@@ -1,0 +1,76 @@
+{
+  "source_manifest_sha256": "d83f474f4aab409d100f87d236341c002bca59ee59bd21d48949647bd1a9007d",
+  "reader_manifest_sha256": "87652b681e5f6000c96d6e8afc49ebd5826c61b89f16669c5f60630f38f6a520",
+  "change": "Only services imports changed to local package-relative imports and line endings normalized to LF; frozen source unchanged.",
+  "files": {
+    "tinvest_sync": {
+      "source_sha256": "4a28e61d4f8da542c9f815600dfa5d5755952076f19ada615201a2e3df90a90b",
+      "adapted_sha256": "ff31a1797a6438debcd55625a68543b5dad916e303ead0e06140da40720d5a03"
+    },
+    "tinvest_identity": {
+      "source_sha256": "34aedcc29933e7e55c9b8bed8d3a0c041ac72409bc8a85c661fdf75253182539",
+      "adapted_sha256": "da4133b4c9db57f24cac446a2e0f6fe726230718199457fc7495e6b5480177c3"
+    },
+    "tinvest_price": {
+      "source_sha256": "3e9ed7b29bf89c6b5a053e7a3053ebc63cb458ee612dcef65d754ee6dcad788c",
+      "adapted_sha256": "c1405d972db1c2aed3be95f230d83126f2806a876e0460a230d6275495c04979"
+    },
+    "tinvest_readonly": {
+      "source_sha256": "9b7e5488d3986a78d851d90486548a62339b7e8fb78038abeae774dd2c5e7ef1",
+      "adapted_sha256": "727ca3f5f5c51cc51a78c34fd0c83cef2666c8f15bc817002bdb591bf2bab13a"
+    },
+    "tinvest_valuation": {
+      "source_sha256": "08dc922b3900f1b0f108ee229951a663598ffdda4c4112b088f48adc060a93c5",
+      "adapted_sha256": "7aecb93bf18f90042af225422daaf17cf94e7b59771d51f4a2865c74d1983c77"
+    },
+    "tinvest_semantic_profile": {
+      "source_sha256": "ccc6950d761d49039d79bd80fe2867cd82a45ceeb5292f59298ca41b6b90a1a8",
+      "adapted_sha256": "4f3931dd8968973cdf149f3f3ae4546dc8a16eb0c3b8fb1d799d6b6f423ccc24"
+    },
+    "tinvest_diagnostics": {
+      "source_sha256": "0338dd18d838df7e11d74febf691e477333705115538d5c6ffb65977d0504de8",
+      "adapted_sha256": "7bb52cf930388427744c1e5e522c2cf007ca2fcdeadbd165b9d0e6c97eb1aeea"
+    },
+    "tinvest_withdrawal": {
+      "source_sha256": "42cc83e8d73ff237d6005add2bba86e963f377cd13be6b6ad8fd0040d5bcbee2",
+      "adapted_sha256": "4ab69926a5b89343feba9c5ed1f57d888e6a1cb46c1b0d68ec09f74fb08ded60"
+    },
+    "tinvest_rate": {
+      "source_sha256": "21aa34993858ff2b17fd0e28a86f4e8f7ddb863bb74cd15d698f07e406dd24df",
+      "adapted_sha256": "21aa34993858ff2b17fd0e28a86f4e8f7ddb863bb74cd15d698f07e406dd24df"
+    },
+    "tinvest_reconciliation": {
+      "source_sha256": "7dd871dd2315d5af761311bf794dd1554181888e34200cfe3ddc0d681ebae4c7",
+      "adapted_sha256": "d6847f45b2dd1d04ca204ef8b309f95ee923a8b07283dff52763830dbdc4120e"
+    },
+    "tinvest_history": {
+      "source_sha256": "329630f4c8e51f23c2094ae37fb0b4480287e82180ab853ff2cb7b6a184aed87",
+      "adapted_sha256": "ac3af02360ef74576d6a93cf55c01486ab6a44697fff77df9255a1e116890b66"
+    },
+    "tinvest_coverage": {
+      "source_sha256": "8227cbf57e6fc507cc220e8aa8a113b75e47ce6050635287a3f8d2ad7cb940f0",
+      "adapted_sha256": "dae938939d07221f30e8dcd0892cf484e313716772353d94deb6ecf61c06ea72"
+    },
+    "tinvest_sealed": {
+      "source_sha256": "cea790c609b4f5ed7591ea3eb22f674ba6bd34a3db024c84e05c0ce4b60dc51c",
+      "adapted_sha256": "cea790c609b4f5ed7591ea3eb22f674ba6bd34a3db024c84e05c0ce4b60dc51c"
+    }
+  },
+  "managed_broker": {
+    "source_manifest_sha256": "79594713c4049881be501995ebd15e659ed838ff45b5501d8d95e6e49ebfcfa3",
+    "files": {
+      "tinvest_candidate_transport": {
+        "source_sha256": "683ec0b9b1117e09ddd7c17cea62144521f368c9aa2df46bae3b82c0c2147aba",
+        "adapted_sha256": "529f8edc314d339c65217a9283655d17cdb78eab76b8b86e1930e552af0d4d99"
+      },
+      "tinvest_direct_route": {
+        "source_sha256": "faa24ebb4deee02aef03a88c88825d031fd68e5a0729880d9f4af3f0e38a88f4",
+        "adapted_sha256": "5639b3df7d75adee6102246ab1ba45c08ae8218ae081ec9d07f0e1524176d92b"
+      },
+      "paced_broker_worker": {
+        "source_sha256": "ad90ee70bd1dc9568864c868887254fb81f9a959bae47052589fb79e8ad08cd3",
+        "adapted_sha256": "5c88ee4cce96e094d1b4d199fb65f4a78bc0174fdfa7d38825239d640269a374"
+      }
+    }
+  }
+}
