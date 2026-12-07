@@ -109,10 +109,11 @@ def export_report(path, title, caption, summary, details, *, columns=SUMMARY_COL
         labels = [row[0].strftime('%m.%Y') if isinstance(row[0], date) else str(row[0]) for row in summary]
         values = [(caption, [row[index-1] for row in summary]) for index, caption in chart_columns]
         _chart(main, title, labels, values, temporal, 'H4')
-    elif columns == SUMMARY_COLUMNS:
-        units = sorted({unit for _, unit, value in summary if value is not None})
+    elif columns[:3] == SUMMARY_COLUMNS:
+        amounts = [row[:3] for row in summary]
+        units = sorted({unit for _, unit, value in amounts if value is not None})
         for index, unit in enumerate(units):
-            groups = [(str(label), value) for label, currency, value in summary if currency == unit]
+            groups = [(str(label), value) for label, currency, value in amounts if currency == unit]
             _chart(main, f'{title} · {unit}', [label for label, _ in groups],
                    [(unit, [value for _, value in groups])], temporal, f'H{4 + index * 23}', chart_index=index)
     destination = Path(path)

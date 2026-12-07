@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "2.1.94-beta"
+  #define AppVersion "2.1.104-beta"
 #endif
 #ifndef Payload
   #define Payload "..\windows-final\dist\InvestmentsCompanion"
@@ -26,7 +26,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\{#VersionDir}\{#AppExe},0
 SetupIconFile=..\invest_portfolio\assets\investments.ico
 OutputDir=release
-OutputBaseFilename=Investments-Companion-{#AppVersion}-Setup-x64-2026-12-05
+OutputBaseFilename=Investments-Companion-{#AppVersion}-Setup-x64-2026-12-07
 Compression=lzma2/fast
 SolidCompression=yes
 WizardStyle=modern

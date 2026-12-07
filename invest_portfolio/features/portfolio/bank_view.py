@@ -88,6 +88,16 @@ def quantity(value):
     return None
 
 
+def futures_terms(quote):
+    from .read_model import number
+
+    points = number(quote.get('points'))
+    increment = number(quote.get('increment'))
+    step_value = number(quote.get('step_value'))
+    factor = step_value / increment if increment and increment > 0 and step_value and step_value > 0 else None
+    return points, factor
+
+
 def position_valuation(position):
     """Compare like-for-like cash quotes of the remaining long position."""
     if position.get('instrumentType') not in COMPARABLE_INSTRUMENTS:
@@ -188,6 +198,7 @@ class BankDataset:
         self.security_reference = load_reference() if callable(load_reference) else {}
         previous = getattr(self, 'snapshots', {})
         self.snapshots = {}
+        self._position_operation_indexes = {}
         self.unreadable_snapshots = set()
         for account in self.accounts:
             key = account['id']
@@ -611,10 +622,9 @@ class BankDataset:
 
     def futures_quote(self, key, position):
         quote = self.snapshots.get(key, {}).get('future_quotes', {}).get(position.get('instrumentUid'), {})
-        points = Decimal(quote['points']) if 'points' in quote else None
+        points, factor = futures_terms(quote)
         entry = quantity(position.get('averagePositionPricePt'))
         contracts = quantity(position.get('quantity'))
-        factor = Decimal(quote['step_value']) / Decimal(quote['increment']) if 'increment' in quote else None
         multiplier = abs(contracts) * factor if contracts and factor is not None else None
         current = points * multiplier if points is not None and multiplier is not None else None
         initial = entry * multiplier if entry is not None and multiplier is not None else None
@@ -629,19 +639,38 @@ class BankDataset:
         change = (current - initial) if contracts > 0 else (initial - current)
         return change, change / initial * 100
 
-    def position_operations(self, key, position):
+    def position_operations(self, key, position, *, bond_figi_history=False):
+        uid = position.get('instrumentUid')
+        figi = position.get('figi')
+        position_uid = position.get('positionUid')
+        include_bond_history = bond_figi_history and position.get('instrumentType') == 'bond'
+        allow_bond_alias = (
+            include_bond_history and bool(figi)
+            and sum(row.get('figi') == figi and bool(quantity(row.get('quantity')))
+                    for _, row in self.position_records(key, 'bond')) == 1
+        )
+
         def matches(row):
-            uid, event_uid = position.get('instrumentUid'), row.get('instrumentUid')
+            event_uid = row.get('instrumentUid')
+            if (include_bond_history
+                    and row.get('instrumentType') == 'bond' and position_uid
+                    and row.get('positionUid') == position_uid):
+                return True
             if uid and event_uid:
-                return uid == event_uid
-            return bool(position.get('figi') and position['figi'] == row.get('figi'))
+                return uid == event_uid or (allow_bond_alias and figi == row.get('figi')
+                                            and row.get('instrumentType') in (None, '', 'bond'))
+            return bool(figi and figi == row.get('figi'))
 
         operations = []
-        uid = position.get('instrumentUid')
-        for _, snapshot in self.observed(key):
-            for row in snapshot.get('operations', ()):
-                if row.get('state') != 'OPERATION_STATE_EXECUTED':
-                    continue
+        for account, snapshot in self.observed(key):
+            rows = snapshot.get('operations', ())
+            by_uid, by_figi, by_position = self._operation_indexes(account['id'], rows)
+            candidates = set(by_uid.get(uid, ()))
+            candidates.update(by_figi.get(figi, ()))
+            if include_bond_history:
+                candidates.update(by_position.get(position_uid, ()))
+            for index in sorted(candidates):
+                row = rows[index]
                 children = row.get('childOperations') or ()
                 if row.get('type') in MARGIN_TYPES and children:
                     # The parent payment is the account-wide clearing entry.
@@ -651,6 +680,26 @@ class BankDataset:
                 elif matches(row):
                     operations.append(row)
         return operations
+
+    def _operation_indexes(self, account, rows):
+        if account not in self._position_operation_indexes:
+            by_uid, by_figi, by_position = defaultdict(list), defaultdict(list), defaultdict(list)
+            for index, row in enumerate(rows):
+                if row.get('state') != 'OPERATION_STATE_EXECUTED':
+                    continue
+                children = row.get('childOperations') or ()
+                if row.get('type') in MARGIN_TYPES and children:
+                    for uid in {child.get('instrumentUid') for child in children} - {None, ''}:
+                        by_uid[uid].append(index)
+                    continue
+                if uid := row.get('instrumentUid'):
+                    by_uid[uid].append(index)
+                if figi := row.get('figi'):
+                    by_figi[figi].append(index)
+                if row.get('instrumentType') == 'bond' and (position_uid := row.get('positionUid')):
+                    by_position[position_uid].append(index)
+            self._position_operation_indexes[account] = by_uid, by_figi, by_position
+        return self._position_operation_indexes[account]
 
     def position_tickers(self, key):
         """Recover the ticker only when published bank operations agree on an instrument UID."""

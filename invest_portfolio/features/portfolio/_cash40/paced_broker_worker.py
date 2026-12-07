@@ -161,7 +161,7 @@ def read_futures_quotes(reader, portfolio, clock, previous=None):
 
 
 def read_derivative_specs(reader, portfolio, previous, archive, clock):
-    from ..bank_view import bank_money
+    from ..instrument_terms import derivative_terms
 
     specs = dict(previous)
     active = [(row.get('instrumentUid'), row.get('instrumentType'))
@@ -177,19 +177,7 @@ def read_derivative_specs(reader, portfolio, previous, archive, clock):
             contract = response.get('instrument', {})
             if not isinstance(contract, dict) or contract.get('uid') != uid:
                 continue
-            result = {}
-            for key in ('name', 'basicAsset', 'ticker'):
-                text = contract.get(key)
-                if isinstance(text, str) and 0 < len(text) <= 160 and text.isprintable():
-                    result[key] = text
-            if contract.get('expirationDate'):
-                result['expiry'] = datetime.fromisoformat(stamp(contract['expirationDate'])).date().isoformat()
-            direction = contract.get('direction')
-            if direction in ('OPTION_DIRECTION_CALL', 'OPTION_DIRECTION_PUT'):
-                result['optionType'] = 'Call' if direction == 'OPTION_DIRECTION_CALL' else 'Put'
-            code, price = bank_money(contract.get('strikePrice'))
-            if code and price is not None and price > 0:
-                result['strike'] = {'currency': code, 'amount': str(price)}
+            result = derivative_terms(contract)
             if result:
                 specs[uid] = result
         except (BrokerReadError, ArithmeticError, AttributeError, TypeError, ValueError):

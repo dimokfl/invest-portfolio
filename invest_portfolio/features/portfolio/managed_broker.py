@@ -215,14 +215,20 @@ class ManagedBroker:
         return load(self.directory)
 
     def refresh_security_reference(self, positions, today, *, name_uids=()):
-        from .security_reference import collect, publish
+        from .security_reference import collect, pending_names, publish, reference_jobs, register
 
         if not positions and not name_uids:
             return {}
         saved = self.security_reference()
-        entries = self._read_market_data(lambda reader: collect(reader, positions, saved, today, name_uids=name_uids))
+        registered = register(positions, saved, today)
+        publish(self.directory, registered)
+        saved.update(registered)
+        names = pending_names((*name_uids, *(uid for uid, _ in positions)), saved, today)
+        if not names and not reference_jobs(positions, saved, today):
+            return registered
+        entries = self._read_market_data(lambda reader: collect(reader, positions, saved, today, name_uids=names))
         publish(self.directory, entries)
-        return entries
+        return {**registered, **entries}
 
     def read_instrument_names(self, instrument_ids):
         instruments = tuple(dict.fromkeys(instrument_ids))[:30]

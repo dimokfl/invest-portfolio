@@ -9,11 +9,11 @@ from PyQt6.QtGui import QFontMetrics,QPainter,QPalette,QPolygonF
 class WrappedReportNames(QStyledItemDelegate):
     def sizeHint(self, option, index):
         size = super().sizeHint(option, index)
-        if self.parent().property('positionRegister'):
+        if self.parent().property('positionRegister') or self.parent().uniformRowHeights():
             return size
         prepared = QStyleOptionViewItem(option)
         self.initStyleOption(prepared, index)
-        margin = 36 if not prepared.icon.isNull() else 18
+        margin = 36 if prepared.features & QStyleOptionViewItem.ViewItemFeature.HasDecoration else 18
         width = max(20, self.parent().columnWidth(index.column()) - margin)
         height = prepared.fontMetrics.boundingRect(
             QRect(0, 0, width, 10000), Qt.TextFlag.TextWordWrap | Qt.TextFlag.TextWrapAnywhere,
@@ -285,6 +285,11 @@ class FittedColumns(QObject):
                 table.resizeColumnToContents(column)
                 if header.sectionSize(column) < minimums.get(column, 0):
                     header.resizeSection(column, minimums[column])
+            if detailed and table.property('purchaseSortColumns'):
+                order = [header.logicalIndex(index) for index in range(4)]
+                name = order[1]
+                remainder = table.viewport().width() - sum(header.sectionSize(index) for index in order if index != name)
+                header.resizeSection(name, min(header.sectionSize(name), max(100, remainder)))
             return
         available = table.viewport().width()
         if not columns or available < len(columns):

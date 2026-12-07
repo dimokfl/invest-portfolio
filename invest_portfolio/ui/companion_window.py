@@ -70,6 +70,7 @@ class CompanionWindow(MonitoringShell):
         self.bank_workspace = None
         self.bank_dataset = None
         self.reference_task = None
+        self.reference_timer = None
         self.current_screen = 'overview'
         self.broker_module_root = broker_module_root
         self.settings_scroll = None
@@ -135,7 +136,7 @@ class CompanionWindow(MonitoringShell):
         for key, title in (('light', 'Светлая'), ('dark', 'Тёмная')):
             button = QPushButton(title)
             button.setObjectName('CpMode')
-            button.setMinimumWidth(62)
+            button.setMinimumWidth(76)
             button.setCheckable(True)
             button.clicked.connect(lambda checked=False, mode=key: self._set_mode(mode))
             self.mode_buttons[key] = button
@@ -235,6 +236,7 @@ class CompanionWindow(MonitoringShell):
             side_layout.addWidget(self.data_source)
         self.profile_note = QLabel('Сохранённый портфель\nПросмотр отдельной копии')
         self.profile_note.setObjectName('CpProfileNote')
+        self.profile_note.setWordWrap(True)
         side_layout.addWidget(self.profile_note)
         self.botanical = QLabel()
         self.botanical.setFixedHeight(100)
@@ -254,7 +256,7 @@ class CompanionWindow(MonitoringShell):
         outer.addWidget(body, 1)
         today = context.clock.now().astimezone(ZoneInfo(context.config.timezone)).date()
         self._flows = cash_ledger(context.config.db_path, today, self.portfolio.model.accounts)
-        self.home = CompanionReports(context)
+        self.home = CompanionReports(context, branding=self.logo_service)
         self.home.set_scope(self.portfolio.model, 'all', None, self._flows)
         self.home.set_report('overview')
         self.home.report_changed.connect(self._home_report_changed)
@@ -455,8 +457,8 @@ class CompanionWindow(MonitoringShell):
             'QFrame#CpActiveModule QLabel {color:' + warm_text + ';background:transparent;}'
             'QLabel#CpThemeName {background:' + c['secondary'] + ';border-radius:15px;padding:6px 15px;font-size:13px;}'
             'QFrame#CpModeGroup {background:transparent;border:1px solid ' + c['border'] + ';border-radius:19px;}'
-            'QPushButton#CpMode {background:transparent;border:1px solid transparent;border-radius:14px;padding:6px 7px;font-size:13px;}'
-            'QPushButton#CpMode:checked {background:' + mode_active + ';color:#392819;border:1px solid ' + c['border'] + ';font-weight:600;}'
+            'QPushButton#CpMode {background:transparent;border:1px solid transparent;border-radius:14px;padding:6px 9px;font-size:13px;font-weight:600;}'
+            'QPushButton#CpMode:checked {background:' + mode_active + ';color:#392819;border:1px solid ' + c['border'] + ';}'
             'QPushButton#CpMode:focus {border:1px solid ' + c['accent'] + ';}'
             'QPushButton#CpRefresh {background:' + c['secondary'] + ';color:' + c['text'] + ';border:1px solid ' + c['border'] + ';border-radius:15px;padding:6px 11px;font-size:13px;font-weight:600;}'
             'QPushButton#CpRefresh:hover,QPushButton#CpRefresh:focus {border-color:' + c['accent'] + ';}'
@@ -588,12 +590,14 @@ class CompanionWindow(MonitoringShell):
         if key == 'calendar':
             if self.calendar_page is None:
                 from ui.companion_calendar import CompanionCalendar
-                self.calendar_page = CompanionCalendar(self.context, self.portfolio.model)
+                self.calendar_page = CompanionCalendar(self.context, self.portfolio.model, branding=self.logo_service)
                 self.calendar_page.notice.hide()
                 self.calendar_page.instrument_requested.connect(self._show_payment_instrument)
                 self.screens.addWidget(self.calendar_page)
             self.calendar_page.show_calendar()
-            self.calendar_page.set_bank_data(self._bank_data() if bank_enabled or self._bank_combined() else None)
+            source = self._bank_data() if bank_enabled or self._bank_combined() else None
+            if self.calendar_page.bank_data is not source:
+                self.calendar_page.set_bank_data(source)
             self.screens.setCurrentWidget(self.calendar_page)
             for name, button in self.local_buttons.items():
                 button.setChecked(name == key)
@@ -884,6 +888,30 @@ class CompanionWindow(MonitoringShell):
         self.reference_timer.timeout.connect(self._refresh_security_reference)
         self.reference_timer.start()
         QTimer.singleShot(2_000, self._refresh_security_reference)
+        QTimer.singleShot(2_000, self._preload_company_logos)
+
+    def _preload_company_logos(self):
+        if not self.logo_service.enabled or not self._bank_enabled() or not self.isVisible():
+            return
+        from ui.bank_workspace import ASSET_KINDS
+
+        bank = self._bank_data()
+        instruments = {}
+        for _, position in bank.position_records(None, None):
+            kind = position.get('instrumentType')
+            uid = position.get('instrumentUid')
+            if kind not in ('bond', 'share', 'etf') or not uid or uid in instruments:
+                continue
+            reference = bank.security_reference.get(uid, {})
+            ticker = reference.get('ticker') or position.get('ticker') or position.get('figi')
+            name = reference.get('name') or bank.instrument_name(ticker, position.get('figi'), ())
+            instruments[uid] = {'kind': ASSET_KINDS[kind], 'name': name, 'ticker': ticker,
+                                'isin': reference.get('isin'), 'legs': [{'raw': {'brand': position.get('brand')}}]}
+        theme = self.portfolio.theme.currentData()
+        from ui.company_branding import issuer_icon
+
+        for row in instruments.values():
+            issuer_icon(self.logo_service, row, theme)
 
     def _render_position_marks(self):
         if self.bank_workspace is not None and self.current_screen in ('accounts', 'portfolio'):
@@ -898,13 +926,16 @@ class CompanionWindow(MonitoringShell):
 
     def _refresh_security_reference(self):
         method = getattr(self.managed_broker, 'refresh_security_reference', None)
-        if not callable(method) or self.reference_task is not None or not self.isVisible() or not self._bank_enabled():
+        # The local ledger always opens offline and read-only. The managed broker
+        # opts in separately through enable_broker_auto_refresh.
+        if (self.reference_timer is None or not self.reference_timer.isActive() or not callable(method)
+                or self.reference_task is not None or not self.isVisible() or not self._bank_enabled()):
             return
         if self.managed_panel is not None and self.managed_panel.task is not None:
             return
         bank = self._bank_data()
         positions = sorted({(uid, position['instrumentType']) for _, position in bank.position_records(None, None)
-                            if position.get('instrumentType') in ('bond', 'share')
+                            if position.get('instrumentType') in ('bond', 'share', 'etf', 'futures', 'option')
                             and (uid := position.get('instrumentUid'))})
         from features.portfolio.instrument_history import catalogue
         from ui.managed_broker import BrokerTask
@@ -917,12 +948,14 @@ class CompanionWindow(MonitoringShell):
         today = self.context.clock.now().astimezone(bank.zone).date()
         self.reference_task = BrokerTask(lambda _: method(positions, today, name_uids=missing_names), self)
         self.reference_task.succeeded.connect(self._publish_security_reference)
+        self.reference_task.failed.connect(self._reference_refresh_failed)
         self.reference_task.finished.connect(self._finish_security_reference)
         self.reference_task.start()
 
     def _publish_security_reference(self, entries):
         if entries:
             self._bank_data().security_reference.update(entries)
+            self._preload_company_logos()
             if self.extra_reports is not None:
                 self.extra_reports.refresh_bank_assets()
             if self.bank_workspace is not None and self.current_screen in ('accounts', 'portfolio'):
@@ -935,6 +968,9 @@ class CompanionWindow(MonitoringShell):
     def _finish_security_reference(self):
         self.reference_task.deleteLater()
         self.reference_task = None
+
+    def _reference_refresh_failed(self, _message):
+        self.statusBar().showMessage('Справочник бумаг не обновился. Используются сохранённые данные.', 10_000)
 
     def _refresh_stale_broker_data(self):
         if self.managed_broker is None or not self.isVisible():
@@ -952,9 +988,11 @@ class CompanionWindow(MonitoringShell):
         self.managed_panel.refresh(background=True)
 
     def _reload_bank_workspace(self):
+        # Publish committed positions before the reference worker picks them up.
         QTimer.singleShot(250, self._refresh_security_reference)
         if self.bank_dataset is not None:
             self.bank_dataset.reload()
+        self._preload_company_logos()
         self._sync_bank_overlay()
         if self.extra_reports is not None and self.extra_reports.bank_view is not None:
             self.extra_reports.bank_view.reload_accounts()
@@ -995,7 +1033,7 @@ class CompanionWindow(MonitoringShell):
 
     def _show_income(self):
         if self.income_page is None:
-            self.income_page = CompanionReports(self.context)
+            self.income_page = CompanionReports(self.context, branding=self.logo_service)
             self.home._history()
             self.income_page.snapshot = self.home.snapshot
             self.income_page.configure_receipts()
@@ -1024,8 +1062,8 @@ class CompanionWindow(MonitoringShell):
             self.statusBar().showMessage('Не удалось открыть папку данных.', 5000)
 
     def _show_home(self):
-        self.home.set_report('overview')
-        self.home.fit_home_charts(175 if self.height() < 830 else 198)
+        if self.home.report != 'overview':
+            self.home.set_report('overview')
         self.screens.setCurrentWidget(self.home_scroll)
         for name, button in self.local_buttons.items():
             button.setChecked(name == 'overview')
@@ -1034,7 +1072,7 @@ class CompanionWindow(MonitoringShell):
         first = self.extra_reports is None
         if first:
             from ui.analytics_catalog import AnalyticsPage
-            self.extra_reports = AnalyticsPage(self)
+            self.extra_reports = AnalyticsPage(self, branding=self.logo_service)
             self.extra_reports.heatmap.market_reader = self.managed_broker
             self.extra_reports.heatmap.fx_history = FxHistory(history_path(self.context.config.data_dir))
             self.extra_reports.heatmap.live_prices = self.home.public_quotes.marks if self.home.public_quotes else {}

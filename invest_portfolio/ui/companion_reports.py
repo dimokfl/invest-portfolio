@@ -8,7 +8,7 @@ from sqlite3 import Error as SQLiteError
 from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
-from PyQt6.QtCore import QPointF, QRectF, Qt, QSize, pyqtSignal
+from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import (
     QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QTabBar,
@@ -29,6 +29,7 @@ from ui.instrument_search import InstrumentSearchEdit
 from ui.companion import archive_button, archive_heading, archive_label_colors, is_archive, series_colors
 from ui.companion_art import icon, screen_mark
 from ui.companion_home import POSITION_QUOTE_KINDS, QUOTE_KINDS, LiveQuotes, annual_values, bank_operating_result, bank_totals
+from ui.company_branding import ISSUER_ROLE, IssuerAvatar, IssuerNameDelegate
 from ui.horizon import TOKENS
 
 ZERO = Decimal(0)
@@ -580,9 +581,10 @@ class CompanionReports(QWidget):
     report_changed = pyqtSignal(str)
     portfolio_requested = pyqtSignal(str, object)
 
-    def __init__(self, context):
+    def __init__(self, context, *, branding=None):
         super().__init__()
         self.context = context
+        self.branding = branding
         self.model = None
         self.flows = None
         self.snapshot = None
@@ -855,6 +857,8 @@ class CompanionReports(QWidget):
         main.addWidget(self.inspector, 1)
         root.addWidget(self.main_card)
         self.table = QTreeWidget()
+        self.table.setUniformRowHeights(True)
+        self.table.setItemDelegateForColumn(1, IssuerNameDelegate(self.table, self))
         self.table.setObjectName('CpReportTable')
         self.table.setRootIsDecorated(False)
         self.table.setAlternatingRowColors(False)
@@ -1107,7 +1111,9 @@ class CompanionReports(QWidget):
     @staticmethod
     def _clear_home_grid(grid):
         while grid.count():
-            grid.takeAt(0).widget().deleteLater()
+            widget = grid.takeAt(0).widget()
+            widget.hide()
+            widget.deleteLater()
 
     @staticmethod
     def _percent(value, base):
@@ -1243,6 +1249,12 @@ class CompanionReports(QWidget):
             name = text_label(row.name, 'CpUpcomingInstrument')
             name.setWordWrap(True)
             name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            reference = getattr(self.bank_data, 'security_reference', {}).get(getattr(row, 'bank_instrument', None), {})
+            name.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            headline.addWidget(IssuerAvatar(self, {
+                'name': row.name, 'ticker': reference.get('ticker'), 'isin': reference.get('isin'),
+                'kind': getattr(row, 'asset_type', None) or ('stock' if row.kind == 'Дивиденд' else 'bond'),
+            }))
             headline.addWidget(name, 1)
             headline.addWidget(text_label(row.kind, 'CpPaymentType'))
             details.addLayout(headline)
@@ -1311,7 +1323,7 @@ class CompanionReports(QWidget):
                         if name.casefold() in {str(ticker).casefold(), str(figi).casefold(),
                                                'инструмент не указан'}:
                             name = quotes.names.get(uid)
-                        changes[account['id']][uid] = value, name, identifier, at
+                        changes[account['id']][uid] = value, name, identifier, at, kind
         for positive, grid in zip((True, False), self.mover_rows):
             self._clear_home_grid(grid)
             for column in range(3):
@@ -1335,7 +1347,7 @@ class CompanionReports(QWidget):
                                   if (row[0] > 0) == positive),
                                  key=lambda entry: (-entry[1][0] if positive else entry[1][0],
                                                     entry[1][2], entry[0]))
-                for number, (uid, (value, name, identifier, at)) in enumerate(entries[:5], 1):
+                for number, (uid, (value, name, identifier, at, kind)) in enumerate(entries[:5], 1):
                     if name is None:
                         missing_names.append(uid)
                     title = name or 'Название недоступно'
@@ -1351,7 +1363,15 @@ class CompanionReports(QWidget):
                     result.setToolTip(f'Последняя биржевая сделка {at:%d.%m в %H:%M} МСК · API Т-Банка')
                     result.setWordWrap(False)
                     self._home_tone(result, value)
-                    rows.addWidget(label, number, 0)
+                    row_layout = QHBoxLayout()
+                    row_layout.setContentsMargins(0, 0, 0, 0)
+                    row_layout.setSpacing(4)
+                    label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                    row_layout.addWidget(IssuerAvatar(self, {
+                        'name': title, 'ticker': identifier, 'kind': 'stock' if kind == 'share' else 'bond',
+                    }))
+                    row_layout.addWidget(label, 1)
+                    rows.addLayout(row_layout, number, 0)
                     rows.addWidget(result, number, 1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 if not entries:
                     rows.addWidget(text_label('Пока нет данных', 'CpBasis'), 1, 0, 1, 2)
@@ -1672,7 +1692,7 @@ class CompanionReports(QWidget):
             unit = '₽' if row.currency == 'RUB' else row.currency or ''
             self._row([row.day.strftime('%d.%m.%Y'), row.name, row.kind, account_label(row.account),
                        RECEIPT_STATUSES[row.status],
-                       amount(row.amount, unit)], index)
+                       amount(row.amount, unit)], index, security=row)
         rub = [(row, value) for row, value in zip(rows, projected, strict=True) if value is not None]
         received = [value for row, value in rub if row.status == 'received']
         expected = [value for row, value in rub if row.status != 'received']
@@ -1739,7 +1759,7 @@ class CompanionReports(QWidget):
             self._set_table(['Дата', 'Инструмент', 'Выплата', 'Счёт', 'Сумма по источнику'])
             visible = [row for row in rows if self.selected_month is None or (row.day.year, row.day.month) == self.selected_month]
             for index, row in enumerate(visible):
-                self._row([row.day.strftime('%d.%m.%Y'), row.name, row.kind, account_label(row.account), amount(row.amount)], index)
+                self._row([row.day.strftime('%d.%m.%Y'), row.name, row.kind, account_label(row.account), amount(row.amount)], index, security=row)
             self._payment_rows = visible
             self.detail_heading.setText('Получено по источникам')
             self.detail_amount.setText(amount(incoming) if rows else 'Нет записей')
@@ -1782,10 +1802,18 @@ class CompanionReports(QWidget):
             self.table.header().setSectionResizeMode(index, QHeaderView.ResizeMode.Stretch if index == 1 else QHeaderView.ResizeMode.ResizeToContents)
         self.table.blockSignals(False)
 
-    def _row(self, values, key):
+    def _row(self, values, key, *, security=None):
         item = QTreeWidgetItem(self.table, values)
         item.setData(0, ROLE, key)
-        item.setSizeHint(0, QSize(0, 36))
+        if security is not None:
+            reference = getattr(self.bank_data, 'security_reference', {}).get(
+                getattr(security, 'bank_instrument', None), {})
+            item.setData(1, ISSUER_ROLE, {
+                'name': security.name,
+                'ticker': reference.get('ticker') or getattr(security, 'ticker', ''),
+                'isin': reference.get('isin'),
+                'kind': getattr(security, 'asset_type', None) or ('stock' if security.kind == 'Дивиденд' else 'bond'),
+            })
         for index, value in enumerate(values):
             item.setToolTip(index, value)
         return item
@@ -1858,6 +1886,8 @@ class CompanionReports(QWidget):
 
     def set_theme(self, theme):
         self.theme = theme
+        for avatar in self.findChildren(IssuerAvatar):
+            avatar.refresh_icon()
         archive = is_archive(theme)
         self.screen_emblem.setPixmap(screen_mark('analytics', theme))
         self._fit_home_appearance()

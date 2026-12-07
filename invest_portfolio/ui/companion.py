@@ -28,8 +28,8 @@ ROLE_PAIRS = {
     'selected': ('#ECE8CF', '#4F6039'),
     'selected_text': ('#173B2B', '#F8F3E6'),
     'header': ('#EDE8D8', '#314C37'),
-    'positive': ('#3E6A39', '#B6D390'),
-    'negative': ('#AA4430', '#FFB393'),
+    'positive': ('#145729', '#BAF1BC'),
+    'negative': ('#A51D21', '#FFC9C9'),
 }
 
 ARCHIVE_ROLE_PAIRS = {
@@ -51,8 +51,8 @@ ARCHIVE_ROLE_PAIRS = {
     'selected': ('#E4C6C0', '#63373A'),
     'selected_text': ('#411C24', '#FFF0D9'),
     'header': ('#E6D6C7', '#473B33'),
-    'positive': ('#386146', '#B5CB99'),
-    'negative': ('#9C293C', '#FDAA9E'),
+    'positive': ('#145729', '#BAF1BC'),
+    'negative': ROLE_PAIRS['negative'],
 }
 
 

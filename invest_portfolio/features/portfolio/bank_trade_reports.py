@@ -5,7 +5,7 @@ from decimal import Decimal
 from hashlib import sha256
 
 from .bank_history_replay import SECURITIES, bond_aliases, market_day, months
-from .bank_view import LEDGER_KINDS, bank_money, event_asset_kind
+from .bank_view import LEDGER_KINDS, bank_money, event_asset_kind, quantity
 from .read_model import number
 from .compact import operation_metrics
 from .report_catalog import Entry, Report, ZERO, in_period
@@ -312,6 +312,18 @@ def bank_trade_report(dataset, model, key, *, account, kind, year, slice_name, s
 
             single_currency = len({unit for _, _, _, _, unit, _ in trades}) == 1
             latest = realized(year + 1 if year else None) if single_currency else None
+            if balance < ZERO and (year is None or year == cutoff.year):
+                figis = {event['figi'] for _, _, event in points if event.get('figi')}
+                positions = snapshot.get('portfolio', {}).get('positions', ())
+                confirmed_short = any(
+                    event_asset_kind(position) == asset
+                    and (position.get('instrumentUid') == uid or position.get('figi') in figis)
+                    and quantity(position.get('quantity')) == balance
+                    for position in positions
+                )
+                if not confirmed_short:
+                    latest = None
+                    api_note = ' '.join(filter(None, (api_note, 'Отрицательный остаток не подтверждён снимком Т-Банка.')))
             previous = realized(year) if year else ZERO
             result = latest - previous if latest is not None and previous is not None else None
             report.entries.append(Entry('Результат сделок · до комиссий' if components else name, name,

@@ -4,10 +4,12 @@ from decimal import Decimal
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QGridLayout, QHBoxLayout, QLabel, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget
 
+from features.company_logos import saved_base_asset
 from features.portfolio.instrument_history import build_history, catalogue, open_change
 from ui.account_labels import account_label
 from ui.bank_workspace import POSITION_TYPE
 from ui.companion_reports import ReportCanvas
+from ui.company_branding import IssuerAvatar
 from ui.dropdown import BelowComboBox
 from ui.instrument_search import InstrumentPicker
 
@@ -27,8 +29,10 @@ def money(value, unit, *, signed=False):
 
 
 class InstrumentHistoryPage(QWidget):
-    def __init__(self):
+    def __init__(self, branding=None):
         super().__init__()
+        self.branding = branding
+        self.theme = 'companion_light'
         self.dataset = self.today = None
         self.choices = {}
         self.selection = None
@@ -51,7 +55,11 @@ class InstrumentHistoryPage(QWidget):
         self.title = QLabel()
         self.title.setObjectName('CpSectionTitle')
         self.title.setWordWrap(True)
-        layout.addWidget(self.title)
+        heading = QHBoxLayout()
+        self.avatar = IssuerAvatar(self, size=30)
+        heading.addWidget(self.avatar)
+        heading.addWidget(self.title, 1)
+        layout.addLayout(heading)
         self.summary = QLabel()
         self.summary.setObjectName('CpContextValue')
         self.summary.setWordWrap(True)
@@ -118,6 +126,11 @@ class InstrumentHistoryPage(QWidget):
         self.rows, self.totals, self.series = [], {}, {}
         self.note = NOTE
         self.title.setText('Выберите бумагу из списка' if self.choices else 'Нет сохранённого списка бумаг Т-Банка')
+        self.avatar.set_issuer({
+            'name': paper['name'], 'ticker': paper['ticker'],
+            'base_asset': saved_base_asset(self.dataset, paper.get('instrumentUid')),
+            'kind': {'share': 'stock', 'etf': 'fund', 'futures': 'future'}.get(paper['kind'], paper['kind']),
+        } if paper else None)
         if paper:
             self.title.setText(f"{paper['name']} · {POSITION_TYPE[paper['kind']]}")
             self.rows, self.totals, self.series, notes = build_history(
@@ -182,5 +195,7 @@ class InstrumentHistoryPage(QWidget):
         self.chart.update()
 
     def set_theme(self, theme):
+        self.theme = theme
+        self.avatar.refresh_icon()
         self.chart.theme = theme
         self.chart.update()

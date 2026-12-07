@@ -5,10 +5,12 @@ from threading import Lock
 from functools import lru_cache
 import re,hashlib,time,sqlite3,math
 from pathlib import Path
-from PyQt6.QtCore import QObject,pyqtSignal,QRectF,Qt,QTimer
+from PyQt6.QtCore import QByteArray,QBuffer,QIODevice,QObject,pyqtSignal,QRectF,QSize,Qt,QTimer
 from PyQt6.QtGui import QIcon,QPixmap,QPainter,QPainterPath,QColor,QFont,QFontMetrics
-from features.company_logos import LogoCache,request_for_row
+from PyQt6.QtWidgets import QApplication, QLabel, QStyle, QStyleOptionViewItem
+from features.company_logos import LogoCache,derivative_underlying,request_for_row
 from ui.horizon import TOKENS
+from ui.responsive_tables import WrappedReportNames
 
 def initials(name):
     if re.match(r'^ОФЗ(?:\s|[0-9])',str(name),re.I):return 'РФ'
@@ -154,13 +156,101 @@ class LogoController(QObject):
                     try:self._arrived.emit(request.key)
                     except RuntimeError:pass
         self._pool.submit(work)
+    @lru_cache(maxsize=512)
+    def _fallback_icon(self, identity, label, theme):
+        icon = circular_icon(None, label, theme)
+
+        def render():
+            data = QByteArray()
+            target = QBuffer(data)
+            target.open(QIODevice.OpenModeFlag.WriteOnly)
+            return bytes(data) if icon.pixmap(128, 128).save(target, 'PNG') else None
+
+        data = self.cache.monogram(identity, label, theme, render)
+        if data:
+            pixels = QPixmap()
+            if pixels.loadFromData(data, 'PNG'):
+                return QIcon(pixels)
+        return icon
+
     def icon(self,row,theme):
+        row=derivative_underlying(row) or row
         req=request_for_row(row,self.directory);state=None
         if req is not None:
             if req.key not in self._memo:self._memo[req.key]=self.cache.load(req,self.clock())
             state=self._memo[req.key]
             if state['refresh'] or self.clock()>=state['retry_at']:self.request(req)
-        data=state['image'] if state else None
-        return circular_icon(data,initials(row.get('name') or row.get('ticker')),theme)
+        label = row.get('badge') or initials(row.get('name') or row.get('ticker'))
+        if state and state['image']:
+            return circular_icon(state['image'], label, theme)
+        identity = req.identity if req else str(row.get('isin') or row.get('ticker') or row.get('name') or '')
+        return self._fallback_icon(identity, label, theme) if identity else circular_icon(None, label, theme)
     def close(self):
         self._closed=True;self._timer.stop();self._pool.shutdown(wait=False,cancel_futures=True)
+        self._fallback_icon.cache_clear()
+
+
+ISSUER_ROLE = Qt.ItemDataRole.UserRole + 40
+
+
+def issuer_icon(branding, row, theme):
+    theme = theme if theme in TOKENS else 'companion_light'
+    if branding is not None:
+        return branding.icon(row, theme)
+    row = derivative_underlying(row) or row
+    return circular_icon(None, row.get('badge') or initials(row.get('name') or row.get('ticker')), theme)
+
+
+class IssuerNameDelegate(WrappedReportNames):
+    """Draw logos from public instrument metadata only, leaving category swatches intact."""
+
+    def __init__(self, table, owner):
+        super().__init__(table)
+        self.owner = owner
+        if owner.branding is not None:
+            owner.branding.changed.connect(self._logo_changed)
+
+    def _logo_changed(self, _key):
+        if self.parent().isVisible():
+            self.parent().viewport().update()
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        if index.data(ISSUER_ROLE):
+            option.displayAlignment = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+            option.decorationPosition = QStyleOptionViewItem.Position.Left
+            option.decorationSize = QSize(22, 22)
+            option.features |= QStyleOptionViewItem.ViewItemFeature.HasDecoration
+
+    def paint(self, painter, option, index):
+        row = index.data(ISSUER_ROLE)
+        if not row:
+            return super().paint(painter, option, index)
+        prepared = QStyleOptionViewItem(option)
+        self.initStyleOption(prepared, index)
+        prepared.icon = issuer_icon(self.owner.branding, row, self.owner.theme)
+        style = prepared.widget.style() if prepared.widget else QApplication.style()
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, prepared, painter, prepared.widget)
+
+
+class IssuerAvatar(QLabel):
+    def __init__(self, owner, row=None, size=22):
+        super().__init__(owner)
+        self.owner = owner
+        self.row = row
+        self.setFixedSize(size, size)
+        if owner.branding is not None:
+            owner.branding.changed.connect(self.refresh_icon)
+        # A label must be placed in its layout before it becomes visible.
+        if row is None:
+            self.hide()
+        self.refresh_icon()
+
+    def set_issuer(self, row):
+        self.row = row
+        self.setVisible(row is not None)
+        self.refresh_icon()
+
+    def refresh_icon(self, _key=None):
+        if self.row is not None:
+            self.setPixmap(issuer_icon(self.owner.branding, self.row, self.owner.theme).pixmap(self.size()))

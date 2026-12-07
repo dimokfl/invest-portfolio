@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 
-from .bank_view import bank_money, quantity
+from .bank_view import bank_money, futures_terms, quantity
 
 
 @dataclass(frozen=True)
@@ -40,10 +40,11 @@ def position_tiles(dataset, account, kind, groups, fx_book=None, *, period='day'
         if kind == 'futures':
             points, _, value, _, at = dataset.futures_quote(connection['id'], position)
             terms = fresh_futures.get(uid, {})
-            if terms.get('at', '') >= (at or '') and 'points' in terms:
-                points = Decimal(terms['points'])
-            if points is not None and 'increment' in terms and 'step_value' in terms:
-                value = abs(count) * points * Decimal(terms['step_value']) / Decimal(terms['increment'])
+            updated_points, factor = futures_terms(terms)
+            if (terms.get('at') or '') >= (at or '') and updated_points is not None:
+                points = updated_points
+            if points is not None and factor is not None:
+                value = abs(count) * points * factor
         else:
             currency, mark = bank_money(position.get('currentPrice'))
             value = abs(count) * mark if mark is not None else None
@@ -77,8 +78,10 @@ def current_opening(dataset, account, instrument):
             continue
         if not dataset.complete_history(connection['id']):
             return None
-        operations = dataset.position_operations(connection['id'], position)
-        opening = opening_from_trades(operations, quantity(position.get('quantity')))
+        operations = dataset.position_operations(
+            connection['id'], position, bond_figi_history=position.get('instrumentType') == 'bond')
+        count = quantity(position.get('quantity'))
+        opening = opening_from_trades(operations, count)
         if opening is None:
             return None
         dates.append(opening)
@@ -150,8 +153,9 @@ def position_change(dataset, account, position, count, period, comparisons, fres
         if kind == 'futures':
             current, entry, _, _, stamp = dataset.futures_quote(account, position)
             quote = fresh_futures.get(uid, {})
-            if quote.get('at', '') >= (stamp or '') and 'points' in quote:
-                current = Decimal(quote['points'])
+            updated_points, _ = futures_terms(quote)
+            if (quote.get('at') or '') >= (stamp or '') and updated_points is not None:
+                current = updated_points
         else:
             currency, current = bank_money(position.get('currentPrice'))
             basis_currency, entry = bank_money(position.get('averagePositionPrice'))

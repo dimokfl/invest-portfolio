@@ -8,7 +8,7 @@ import sys
 from zipfile import BadZipFile
 from zoneinfo import ZoneInfo
 
-VERSION = '2.1.94-beta'
+VERSION = '2.1.104-beta'
 
 
 def parse_window_size(value):

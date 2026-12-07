@@ -5,9 +5,11 @@ from decimal import Decimal
 from PyQt6.QtCore import QDate, QThread, Qt, pyqtSignal
 from PyQt6.QtWidgets import QDateEdit, QGridLayout, QHBoxLayout, QLabel, QPushButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget
 
+from features.company_logos import saved_base_asset
 from features.portfolio.performance_reports import INDICES, benchmark, contributions, fetch_index
 from ui.account_labels import account_label
 from ui.companion_reports import ReportCanvas
+from ui.company_branding import ISSUER_ROLE, IssuerNameDelegate
 from ui.dropdown import BelowComboBox
 from ui.instrument_history import money
 from ui.instrument_search import InstrumentSearchEdit
@@ -44,8 +46,10 @@ class PerformanceJob(QThread):
 class PerformancePage(QWidget):
     open_paper = pyqtSignal(object)
 
-    def __init__(self):
+    def __init__(self, branding=None):
         super().__init__()
+        self.branding = branding
+        self.theme = 'companion_light'
         self.mode = ''
         self.bank = None
         self.groups = ()
@@ -53,6 +57,7 @@ class PerformancePage(QWidget):
         self.job = None
         self.rows = []
         self._instrument_tickers = {}
+        self._instrument_metadata = {}
         self._index_data = {}
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -85,6 +90,7 @@ class PerformancePage(QWidget):
         self.chart.setMinimumHeight(200)
         layout.addWidget(self.chart)
         self.table = QTreeWidget()
+        self.table.setItemDelegateForColumn(0, IssuerNameDelegate(self.table, self))
         self.table.setRootIsDecorated(False)
         self.table.setAlternatingRowColors(True)
         layout.addWidget(self.table, 1)
@@ -157,7 +163,9 @@ class PerformancePage(QWidget):
             return
         self.rows = rows or []
         if self.mode == 'contribution' and self.rows:
-            self._instrument_tickers = {key: paper['ticker'] for key, paper in catalogue(self.bank, self.groups).items()}
+            papers = catalogue(self.bank, self.groups)
+            self._instrument_tickers = {key: paper['ticker'] for key, paper in papers.items()}
+            self._instrument_metadata = papers
         available = rows and (self.mode != 'benchmark' or any(row[3] is not None for row in rows))
         self.status.setText(error or (f'Строк: {len(rows)}' if available else 'За этот период нет сопоставимых данных.'))
         self.render()
@@ -172,6 +180,8 @@ class PerformancePage(QWidget):
             self.open_paper.emit(item.data(0, Qt.ItemDataRole.UserRole))
 
     def set_theme(self, theme):
+        self.theme = theme
+        self.table.viewport().update()
         self.chart.theme = theme
         self.chart.update()
 
@@ -185,6 +195,13 @@ class PerformancePage(QWidget):
                 if prefix_match(self.search.text(), name, self._instrument_tickers.get(key)):
                     item = QTreeWidgetItem(self.table, [name, unit, *(money(value, unit, signed=True) for value in parts), status])
                     item.setData(0, Qt.ItemDataRole.UserRole, key)
+                    paper = self._instrument_metadata.get(key, {})
+                    kind = paper.get('kind')
+                    item.setData(0, ISSUER_ROLE, {
+                        'name': name, 'ticker': self._instrument_tickers.get(key),
+                        'base_asset': saved_base_asset(self.bank, paper.get('instrumentUid')),
+                        'kind': {'share': 'stock', 'etf': 'fund', 'futures': 'future'}.get(kind, kind),
+                    })
         else:
             self.table.setHeaderLabels(BENCHMARK_HEADERS)
             labels, balance, index = [], [], []

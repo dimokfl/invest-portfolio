@@ -31,15 +31,47 @@ class LogoRequest:
     @property
     def url(self):return self.source_url or HOST+self.filename
 
+def saved_base_asset(dataset, uid):
+    if not uid:
+        return None
+    values = {spec['basicAsset'] for snapshot in getattr(dataset, 'snapshots', {}).values()
+              if (spec := snapshot.get('derivative_specs', {}).get(uid, {})).get('basicAsset')}
+    return next(iter(values)) if len(values) == 1 else None
+
+
+def derivative_underlying(row):
+    """Resolve artwork using broker specifications and documented contract codes."""
+    if row.get('kind') not in ('option', 'future', 'futures'):
+        return None
+    from features.issuer_brand_catalog import SHARE_LOGO_IDENTITIES, UNDERLYING_BRANDS
+    bases = {leg.get('raw', {}).get('base_asset') for leg in row.get('legs', ())}
+    if row.get('base_asset'):
+        bases.add(row['base_asset'])
+    bases.discard(None)
+    bases.discard('')
+    if len(bases) > 1:
+        return None
+    base = ' '.join(next(iter(bases), '').split())
+    if code := UNDERLYING_BRANDS.get(base):
+        return {'name': base, 'ticker': code, 'kind': 'stock'}
+    code = base.removeprefix('Акции ').split(' ', 1)[0].upper()
+    if code in SHARE_LOGO_IDENTITIES:
+        return {'name': base, 'ticker': code, 'kind': 'stock'}
+    ticker = str(row.get('ticker') or '').strip().upper()
+    if base.casefold() in ('spdr s&p 500 etf trust', 'spdr sp500 etf trust', 'spy', 'фиксинг мосбиржи spy etf') or (
+            not base and re.fullmatch(r'(?:SF[HMUZ]\d{1,2}|SPYF(?:-\d{1,2}\.\d{2})?|SP500F)', ticker)):
+        return {'name': 'SPDR S&P 500 ETF Trust', 'ticker': 'SPY', 'kind': 'fund',
+                'isin': 'US78462F1030', 'badge': 'SPY'}
+    if base.casefold() in ('индекс мосбиржи', 'индекс мосбиржи (мини)', 'imoex', 'micex') or (
+            not base and re.fullmatch(r'(?:IMOEXF|MXI(?:-\d{1,2}\.\d{2})?|MM[HMUZ]\d{1,2})', ticker)):
+        return {'name': 'Индекс МосБиржи', 'ticker': 'MOEX', 'kind': 'stock', 'badge': 'МБ'}
+    if base.casefold() in ('s&p 500', 'индекс s&p 500', 'spx'):
+        return {'name': 'S&P 500', 'kind': 'index', 'badge': '500'}
+    return None
+
+
 def request_for_row(row,directory=None):
-    # A derivative has no corporate issuer logo of its own. Reuse the explicitly
-    # documented stock underlying only when all supplied legs agree exactly.
-    if row.get('kind') in ('option','future'):
-        from features.issuer_brand_catalog import UNDERLYING_BRANDS
-        bases={leg.get('raw',{}).get('base_asset') for leg in row.get('legs',())}
-        if len(bases)==1 and next(iter(bases)) in UNDERLYING_BRANDS:
-            code=UNDERLYING_BRANDS[next(iter(bases))]
-            return request_for_row(dict(kind='stock',ticker=code,legs=[]),directory)
+    row = derivative_underlying(row) or row
     from features.issuer_brand_catalog import SHARE_LOGO_IDENTITIES
     ticker = str(row.get('ticker') or '').upper()
     candidates=[row.get('isin'), SHARE_LOGO_IDENTITIES.get(ticker) if row.get('kind') == 'stock' else None, ticker]
@@ -157,6 +189,24 @@ class LogoCache:
                 return (json.loads(row[0]), row[1]) if row else None
         except (sqlite3.Error, ValueError):
             return None
+
+    def monogram(self, identity, label, theme, render):
+        """Save standalone artwork without marking it as a provider logo."""
+        if self.database is None:
+            return None
+        identity_hash = hashlib.sha256(f'{identity}|{label}|{theme}'.encode('utf8')).hexdigest()
+        request = LogoRequest('badge_' + identity_hash, 'monogram-v1.png')
+        stored = self._load_database(request)
+        if stored:
+            metadata, image = stored
+            if (metadata.get('state') == 'generated-monogram' and image and len(image) <= MAX_BYTES
+                    and image.startswith(PNG) and hashlib.sha256(image).hexdigest() == metadata.get('sha256')):
+                return image
+        image = render()
+        if image:
+            self._save_database(request, {'state': 'generated-monogram', 'identity': identity,
+                                          'sha256': hashlib.sha256(image).hexdigest()}, image)
+        return image
 
     def _save_database(self, request, meta, data):
         if self.database is None:

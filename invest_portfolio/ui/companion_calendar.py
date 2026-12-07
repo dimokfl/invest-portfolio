@@ -25,7 +25,7 @@ from ui.companion_holdings import label, panel, money
 from ui.horizon import TOKENS
 from ui.income.calendar_preview import IncomeCalendar
 from ui.income.snapshot_reports import SnapshotReportPage
-from ui.responsive_tables import WrappedReportNames
+from ui.company_branding import ISSUER_ROLE, IssuerAvatar, IssuerNameDelegate
 
 ZERO = Decimal(0)
 MONTHS = ('Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь', 'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь')
@@ -73,6 +73,8 @@ def event_amount(row):
     unit = '₽' if row.currency == 'RUB' else row.currency or ''
     if row.amount is None and row.unit_amount is not None:
         return money(row.unit_amount, unit) + ' за шт.'
+    if row.amount is None and row.status == 'announced':
+        return 'Сумма не подтверждена'
     return money(row.amount, unit)
 
 
@@ -128,12 +130,13 @@ class CompanionMonth(IncomeCalendar):
 class CompanionCalendar(QStackedWidget):
     instrument_requested = pyqtSignal(object)
 
-    def __init__(self, context, model, data=None):
+    def __init__(self, context, model, data=None, *, branding=None):
         super().__init__()
         self.context, self.model = context, model
         self.bank_data = None
         self._use_current_date = data is None
         self.data = data if data is not None else IncomeApplicationService(context).load_snapshot()
+        self.branding = branding
         self.theme = context.settings.get('monitoring_theme', 'companion_light')
         self.selected_dates = None
         self.selected_key = None
@@ -262,7 +265,7 @@ class CompanionCalendar(QStackedWidget):
         self.events.setRootIsDecorated(False)
         self.events.setWordWrap(True)
         self.events.setTextElideMode(Qt.TextElideMode.ElideNone)
-        self.events.setItemDelegateForColumn(0, WrappedReportNames(self.events))
+        self.events.setItemDelegateForColumn(0, IssuerNameDelegate(self.events, self))
         self.events.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.events.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.events.header().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
@@ -416,6 +419,11 @@ class CompanionCalendar(QStackedWidget):
         return (info.get('name') or row.name, info.get('ticker') or tickers.get(row.bank_instrument),
                 info.get('isin'), row.bank_instrument, row.name)
 
+    def issuer(self, row):
+        name, ticker, isin, *_ = self._instrument_fields(row)
+        kind = row.asset_type or ('stock' if row.kind == 'Дивиденд' else 'bond')
+        return {'name': name, 'ticker': ticker, 'isin': isin, 'kind': kind}
+
     def scoped(self, rows, query=None):
         account, kind, status = self.account.currentData(), self.kind.currentData(), self.status.currentData()
         query = self.instrument_search.text() if query is None else query
@@ -476,6 +484,7 @@ class CompanionCalendar(QStackedWidget):
             metadata = f'{row.kind} · {account_label(row.account)} · {row.day:%d.%m.%y}'
             item = QTreeWidgetItem(self.events, [f'{row.name}\n{metadata}', event_amount(row), status])
             item.setData(0, Qt.ItemDataRole.UserRole, row)
+            item.setData(0, ISSUER_ROLE, self.issuer(row))
             item.setTextAlignment(1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             schedule_note = (f'\nДата по графику Т-Банка: {row.scheduled_day:%d.%m.%Y}. '
                              'Показан ближайший будний день.' if row.scheduled_day and row.scheduled_day != row.day else '')
@@ -650,6 +659,7 @@ class CompanionCalendar(QStackedWidget):
             painter.end()
             mark.setPixmap(image)
         self.calendar.updateCells()
+        self.card.avatar.refresh_icon()
         self.card.apply_status_color()
 
 
@@ -670,7 +680,12 @@ class PaymentCard(QScrollArea):
         root.addWidget(self.back, 0, Qt.AlignmentFlag.AlignLeft)
         self.title = label('', 'CpHoldingTitle')
         self.amount = label('', 'CpPaymentAmount')
-        root.addWidget(self.title)
+        heading = QHBoxLayout()
+        self.avatar = IssuerAvatar(owner, size=40)
+        heading.addWidget(self.avatar)
+        heading.addWidget(self.title, 1)
+        self.title.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        root.addLayout(heading)
         root.addWidget(self.amount)
         facts, box = panel()
         self.facts = {}
@@ -696,6 +711,7 @@ class PaymentCard(QScrollArea):
         self.row = row
         principal = row.status == 'principal'
         self.title.setText(row.name)
+        self.avatar.set_issuer(self.owner.issuer(row))
         self.amount.setText(event_amount(row))
         self.facts['account'].setText(account_label(row.account))
         day = row.day.strftime('%d.%m.%Y')

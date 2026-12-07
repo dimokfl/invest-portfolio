@@ -9,7 +9,8 @@ from PyQt6.QtCore import QEvent, QEasingCurve, QPointF, QRect, Qt, QRectF, QTime
 from PyQt6.QtGui import QBrush,QLinearGradient,QPainter,QPainterPath,QColor,QPen,QPixmap,QIcon
 from PyQt6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,
     QLineEdit,QPushButton,QStackedWidget,QTreeWidget,QTreeWidgetItem,QHeaderView,QScrollArea,
-    QFrame,QSizePolicy,QToolTip,QFileDialog,QMessageBox)
+    QFrame,QSizePolicy,QToolTip,QFileDialog,QMessageBox,QStyle,QStyleOptionViewItem)
+from features.company_logos import saved_base_asset
 from features.portfolio.bank_view import CLASSES, LEDGER_KINDS
 from features.portfolio.report_catalog import (BANK_FACT_REPORTS, CASH_CLASS, CATALOG, SLICES, POSITION_REPORTS,
                                                bank_asset_report, bank_fact_report, build_report, payout_share_basis, ZERO)
@@ -24,11 +25,12 @@ from ui.portfolio_heatmap import PortfolioHeatmap
 from ui.analytics_workspace import number_text
 from ui.monitoring_theme import PALETTES
 from ui.account_labels import account_label
-from ui.companion import archive_heading, is_archive, series_colors
+from ui.companion import ROLE_PAIRS, archive_heading, is_archive, series_colors
 from ui.companion_art import icon
 from ui.horizon import TOKENS
 from ui.horizon_tabs import motion_allowed
 from ui.dropdown import BelowComboBox as QComboBox
+from ui.company_branding import ISSUER_ROLE, IssuerNameDelegate
 from ui.responsive_tables import ReportHeader,ReportTableItem,WrappedReportNames,center_report_table,center_report_row
 
 
@@ -38,15 +40,33 @@ RESULT_SIGN = Qt.ItemDataRole.UserRole + 2
 def result_ink(theme, sign):
     light = theme == 'light' or theme.endswith('_light')
     if sign and sign > 0:
-        return QColor('#145729' if light else '#A5E3A7')
+        return QColor(ROLE_PAIRS['positive'][0 if light else 1])
     if sign and sign < 0:
-        return QColor('#A51D21' if light else '#FF9D9D')
+        return QColor(ROLE_PAIRS['negative'][0 if light else 1])
     return QColor('#151515' if light else '#F5F1E9')
 
 
 def summary_value(text, sign=None):
     role = 'positive' if sign and sign > 0 else 'negative' if sign and sign < 0 else 'neutral'
     return f'<span style="font-size:14pt; font-weight:650; color:${role}">{escape(text)}</span>'
+
+
+class SignedReportValues(WrappedReportNames):
+    def paint(self, painter, option, index):
+        if not index.data(RESULT_SIGN) or not option.state & QStyle.StateFlag.State_Selected:
+            return super().paint(painter, option, index)
+        prepared = QStyleOptionViewItem(option)
+        self.initStyleOption(prepared, index)
+        style = prepared.widget.style()
+        area = style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, prepared, prepared.widget)
+        text, prepared.text = prepared.text, ''
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, prepared, painter, prepared.widget)
+        painter.save()
+        painter.setClipRect(option.rect, Qt.ClipOperation.IntersectClip)
+        painter.setPen(index.data(Qt.ItemDataRole.ForegroundRole).color())
+        painter.setFont(prepared.font)
+        painter.drawText(area, int(prepared.displayAlignment) | Qt.TextFlag.TextWordWrap, text)
+        painter.restore()
 
 
 REPORT_TREE = (
@@ -102,6 +122,19 @@ REPORT_DESCRIPTIONS = {
 
 def display(value,unit='RUB'):
     return 'Нет данных' if value is None else number_text(value)+(' ₽' if unit=='RUB' else ' '+unit)
+
+
+def derivative_subtotal(entries, unit):
+    derivatives = [entry for entry in entries if entry.asset_kind in ('future', 'option') or entry.detail_label]
+    if not derivatives:
+        return None, ''
+    labels = {entry.detail_label for entry in derivatives if entry.detail_label}
+    if len(labels) != 1:
+        return None, ''
+    label = next(iter(labels))
+    if any(entry.unit != unit or entry.detail_amount is None for entry in derivatives):
+        return None, label
+    return sum((entry.detail_amount for entry in derivatives), ZERO), label
 
 
 def report_day(value):
@@ -453,9 +486,10 @@ class CartesianReport(QWidget):
 class AnalyticsPage(QWidget):
     currency_requested = pyqtSignal()
     back_requested=pyqtSignal()
-    def __init__(self,parent=None):
+    def __init__(self, parent=None, *, branding=None):
         super().__init__(parent);self.model=None;self.flows=None;self.taxes=None;self.financing=None;self.theme='dark';self.report=None;self.current_groups=[]
         self._refreshing=False
+        self.branding = branding
         self._rendered_report = None
         self._bank_class_details = {}
         self._source_choices = {}
@@ -518,14 +552,14 @@ class AnalyticsPage(QWidget):
         layout = QVBoxLayout(self.page)
         layout.setContentsMargins(0, 0, 0, 0)
         self.workspace.addWidget(self.page, 1)
-        self.instrument_history = InstrumentHistoryPage()
+        self.instrument_history = InstrumentHistoryPage(self.branding)
         self.instrument_history.hide()
         self.workspace.addWidget(self.instrument_history, 1)
-        self.performance = PerformancePage()
+        self.performance = PerformancePage(self.branding)
         self.performance.hide()
         self.performance.open_paper.connect(self._open_performance_paper)
         self.workspace.addWidget(self.performance, 1)
-        self.heatmap = PortfolioHeatmap()
+        self.heatmap = PortfolioHeatmap(self.branding)
         self.heatmap.hide()
         self.workspace.addWidget(self.heatmap, 1)
         self.fx_book = None
@@ -603,8 +637,9 @@ class AnalyticsPage(QWidget):
         self.groups=QTreeWidget();self.groups.setHeader(ReportHeader(self.groups));self.groups.setHeaderLabels(['Категория','Сумма','Доля']);self.groups.setRootIsDecorated(False);self.groups.setAlternatingRowColors(True)
         center_report_table(self.groups)
         self._wrap_report_names(self.groups, 0)
-        self.groups.setItemDelegateForColumn(1, WrappedReportNames(self.groups))
-        self.groups.setItemDelegateForColumn(2, WrappedReportNames(self.groups))
+        self.groups.setItemDelegateForColumn(0, IssuerNameDelegate(self.groups, self))
+        self.groups.setItemDelegateForColumn(1, SignedReportValues(self.groups))
+        self.groups.setItemDelegateForColumn(2, SignedReportValues(self.groups))
         self.groups.setMinimumWidth(0);self.groups.setMinimumHeight(240);self.groups.header().setSectionResizeMode(0,QHeaderView.ResizeMode.Stretch)
         self.groups.setColumnWidth(1,208);self.groups.setColumnWidth(2,102);charts.addWidget(self.groups, 6);body.addLayout(charts)
         self.detail_hint=QLabel('Выберите категорию на диаграмме или в таблице — ниже появится её состав.');self.detail_hint.setObjectName('Muted');self.detail_hint.setWordWrap(True);body.addWidget(self.detail_hint)
@@ -612,8 +647,9 @@ class AnalyticsPage(QWidget):
         self.details=QTreeWidget();self.details.setHeader(ReportHeader(self.details));self.details.setHeaderLabels(['Дата','Инструмент','Счёт','Сумма','Источник / пояснение','Δ','Кол-во','Доля','Тикер','Вид','Ближайшая дата']);self.details.setRootIsDecorated(False);self.details.setAlternatingRowColors(True);self.details.setMinimumHeight(200)
         center_report_table(self.details)
         self._wrap_report_names(self.details, 1)
-        self.details.setItemDelegateForColumn(3, WrappedReportNames(self.details))
-        self.details.setItemDelegateForColumn(5, WrappedReportNames(self.details))
+        self.details.setItemDelegateForColumn(1, IssuerNameDelegate(self.details, self))
+        self.details.setItemDelegateForColumn(3, SignedReportValues(self.details))
+        self.details.setItemDelegateForColumn(5, SignedReportValues(self.details))
         self.details.setColumnHidden(7, True)
         self.details.header().moveSection(8, 2)
         self.details.setColumnHidden(8, True)
@@ -1391,12 +1427,10 @@ class AnalyticsPage(QWidget):
                 share = g['amount'] / denominator * 100
             amount_text = display(g['amount'], currency) + (' *' if g['unknown'] else '')
             amount_hint = ''
-            if bank_distribution and (not purchase or papers) and g['amount'] is None and g['entries']:
-                estimates = g['entries']
-                labels = {entry.detail_label for entry in estimates}
-                if len(labels) == 1 and all(entry.unit == unit and entry.detail_amount is not None for entry in estimates):
-                    magnitude = sum((entry.detail_amount for entry in estimates), ZERO)
-                    amount_hint = next(iter(labels))
+            if g['amount'] is None and g['entries']:
+                magnitude, label = derivative_subtotal(g['entries'], currency)
+                if magnitude is not None:
+                    amount_hint = label
                     amount_text = display(magnitude, unit) + ' · ' + amount_hint.lower()
             change, percent, partial = change_summary(g['entries'], currency) if purchase else (None, None, False)
             result = (change_cell(change, percent, currency, partial) if purchase and not papers else
@@ -1414,6 +1448,8 @@ class AnalyticsPage(QWidget):
             item.setData(0,Qt.ItemDataRole.UserRole,index)
             item.setData(0,ReportTableItem.SORT_VALUES,{1:g['amount'],2:result.casefold() if ranking else shown_change if purchase and not papers else share})
             item.setToolTip(0, g['name'])
+            if ranking or papers or payout_sources or margin_by_contract:
+                item.setData(0, ISSUER_ROLE, self._entry_issuer(g['entries'][0], g['name']))
             if amount_hint:
                 item.setToolTip(1, amount_hint + ' · ' + display(magnitude, unit))
             center_report_row(item)
@@ -1513,6 +1549,17 @@ class AnalyticsPage(QWidget):
                 self.groups.setCurrentItem(item)
                 self.groups.scrollToItem(item)
                 break
+    def _entry_issuer(self, entry, name):
+        identity = entry.identity or ()
+        kind = entry.asset_kind or (identity[0] if identity else '')
+        uid = identity[1] if len(identity) >= 2 else None
+        dataset = self.bank_view.dataset if self.bank_view is not None else None
+        reference = getattr(dataset, 'security_reference', {}).get(uid, {})
+        ticker = reference.get('ticker') or (entry.ticker if entry.ticker != '—' else '')
+        return {'name': name, 'ticker': ticker, 'isin': reference.get('isin'),
+                'kind': {'share': 'stock', 'etf': 'fund', 'futures': 'future'}.get(kind, kind),
+                'base_asset': saved_base_asset(dataset, uid)}
+
     def _details(self,item,*_):
         self.details.setSortingEnabled(False)
         self.details.clear()
@@ -1548,6 +1595,11 @@ class AnalyticsPage(QWidget):
                                      + ' · Зачислено ' + display(credit, group['unit']) + ' · Списано ' + display(debit, group['unit']))
         entries = [position for entry in group['entries']
                    for position in self._bank_class_details.get((entry.group, entry.account), (entry,))]
+        derivative_labels = sorted({entry.detail_label for entry in entries if entry.detail_label})
+        if derivative_labels:
+            self.detail_hint.setText(self.detail_hint.text() + ' · ' + ' / '.join(derivative_labels))
+        self.details.header().setSectionResizeMode(
+            3, QHeaderView.ResizeMode.ResizeToContents if derivative_labels else QHeaderView.ResizeMode.Interactive)
         denominators = defaultdict(Decimal)
         for entry in entries:
             if entry.amount is not None and entry.amount > ZERO:
@@ -1555,11 +1607,9 @@ class AnalyticsPage(QWidget):
         for e in entries:
             day = report_day(e.day)
             label = f'{day:%d.%m.%Y}' if day is not None and len(e.day) >= 10 else e.day
-            show_derivative = e.detail_amount is not None and (not self.report.purchase_result or self.report.distinct_instruments)
+            show_derivative = e.detail_amount is not None
             value = e.detail_amount if show_derivative else e.amount
             value_text = display(value, e.unit)
-            if show_derivative and self.report.purchase_result:
-                value_text += ' · ' + e.detail_label.lower()
             source = f'{e.detail_label} · {e.source}' if e.detail_label else e.source
             change, percent, _ = change_summary([e], e.unit) if self.report.purchase_result or structure else (None, None, False)
             share = (e.amount / denominators[e.unit] * 100
@@ -1580,7 +1630,12 @@ class AnalyticsPage(QWidget):
             self._set_result(row, 5, change)
             row.setData(0,ReportTableItem.SORT_VALUES,{0:day,1:name.casefold(),2:account_label(e.account).casefold(),3:value,5:change,6:e.count,7:share,8:ticker.casefold() or None,9:e.event_kind.casefold(),10:next_event})
             center_report_row(row)
+            if name and name != '—' and (ticker or e.asset_kind in LEDGER_KINDS
+                                         or e.identity and e.identity[0] not in ('cash', 'currency')):
+                row.setData(1, ISSUER_ROLE, self._entry_issuer(e, name))
             text = (name + (' · ' + ticker if ticker else '')) + '\n' + account_label(e.account) + '\n' + value_text
+            if show_derivative:
+                text += '\n' + e.detail_label
             if e.amount is None and e.detail_amount is None and ticker and e.note.startswith('Цена в пунктах сохранена.'):
                 text += '\n' + e.note
             if e.note.endswith('не сверено с выпиской'):
@@ -1650,16 +1705,28 @@ class AnalyticsPage(QWidget):
             if payout_sources:
                 options['columns'] = ('Бумага', 'Валюта', 'Сумма', 'Доля, %')
                 options['detail_columns'] = ('Бумага', 'Инструмент', 'Тикер', 'Счёт', 'Валюта', 'Сумма', 'Дата', 'Выплата')
+            derivatives = any(entry.detail_amount is not None
+                              for group in self.current_groups for entry in group['entries'])
+            if derivatives and not payout_sources:
+                options['columns'] = ('Категория', 'Валюта', 'Сумма', 'Оценка деривативов', 'Вид оценки')
+                options['detail_columns'] = ('Категория', 'Инструмент', 'Тикер', 'Счёт', 'Валюта',
+                                             'Сумма', 'Дата', 'Оценка деривативов', 'Вид оценки')
             for group in self.current_groups:
                 row = (group['name'], group['unit'], group['amount'])
                 if payout_sources:
                     basis = bases.get(group['unit'])
                     row += (round(group['amount'] / basis * 100, 2) if basis and group['amount'] is not None else None,)
+                elif derivatives:
+                    row += derivative_subtotal(group['entries'], group['unit'])
                 summary.append(row)
                 for entry in group['entries']:
                     row = (entry.group, entry.name, entry.ticker, account_label(entry.account),
                            entry.unit, entry.amount, entry.next_event or entry.day)
-                    details.append(row + (entry.event_kind,) if payout_sources else row)
+                    if payout_sources:
+                        row += (entry.event_kind,)
+                    elif derivatives:
+                        row += (entry.detail_amount, entry.detail_label)
+                    details.append(row)
             caption = ' · '.join((self.account.currentText(), self.slice.currentText(),
                                   self.year.currentText(), self.note.text() if payout_sources else self.report.note))
             options['temporal'] = self.report.chart == 'line'

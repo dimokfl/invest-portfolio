@@ -383,7 +383,7 @@ def bank_asset_report(dataset, model, *, account, kind, pricing, slice_name, rep
     if pricing == 'cost':
         report.note += ' Стоимость покупки относится к открытому остатку.'
     if papers:
-        report.note += ' Фьючерсная экспозиция указана в пояснении к позиции. Она не входит в оценку бумаг.'
+        report.note += ' Фьючерсная экспозиция указана отдельно и не входит в оценку бумаг.'
     elif class_totals:
         report.note += ' Оценки классов приведены как в снимке банка. Показатели срочных классов имеют собственную методику.'
 
@@ -392,15 +392,24 @@ def bank_asset_report(dataset, model, *, account, kind, pricing, slice_name, rep
         bank_kind = 'bond'
     elif report_key == 'dividends':
         bank_kind = 'share'
-    event_groups = {
-        'amortization': 'OPERATION_TYPE_BOND_REPAYMENT',
-        'dividends': 'OPERATION_TYPE_DIVIDEND',
-    }
-    evidence_type = event_groups.get(report_key)
-    evidence = {(event.get('instrumentUid'), event.get('figi')) for snapshot in snapshots.values()
-                for event in snapshot.get('operations', ())
-                if event.get('type') == evidence_type and event.get('state') == 'OPERATION_STATE_EXECUTED'} if evidence_type else set()
-    evidence_ids = {value for pair in evidence for value in pair if value}
+    evidence_ids = set()
+    dividend_dates_by_uid = defaultdict(set)
+    dividend_dates_by_figi = defaultdict(set)
+    if report_key in ('amortization', 'dividends'):
+        for snapshot in snapshots.values():
+            for event in snapshot.get('operations', ()):
+                if event.get('state') != 'OPERATION_STATE_EXECUTED':
+                    continue
+                event_type = event.get('type')
+                uid, figi = event.get('instrumentUid'), event.get('figi')
+                if report_key == 'amortization' and event_type == 'OPERATION_TYPE_BOND_REPAYMENT':
+                    evidence_ids.update(identity for identity in (uid, figi) if identity)
+                elif report_key == 'dividends' and event_type in ('OPERATION_TYPE_DIVIDEND', 'OPERATION_TYPE_DIV_EXT'):
+                    day = str(event.get('date', ''))[:10]
+                    if day and uid:
+                        dividend_dates_by_uid[uid].add(day)
+                    if day and figi:
+                        dividend_dates_by_figi[figi].add(day)
     references = getattr(dataset, 'security_reference', {})
     as_of = date.today()
     ledger_groups = getattr(model, 'groups', ())
@@ -490,10 +499,9 @@ def bank_asset_report(dataset, model, *, account, kind, pricing, slice_name, rep
                     notes = 'Показана оценка премии позиции без включения в доли активов.'
                 value = None
             label = BANK_CLASSES.get(instrument_type, ('Класс не указан',))[0]
-            identity = None
+            identity = (instrument_type, uid or figi or (bank_account['id'], index))
             if papers:
                 label = name
-                identity = (instrument_type, uid or figi or (bank_account['id'], index))
             elif instrument_type == 'bond' and slice_name in ('Подробно', 'Укрупнённо'):
                 bond_types = {full_type('bond_type', raw['bond_type']) for raw in candidates if raw.get('bond_type')}
                 currencies = {str(raw['currency_type']).upper() for raw in candidates if raw.get('currency_type')}
@@ -535,12 +543,8 @@ def bank_asset_report(dataset, model, *, account, kind, pricing, slice_name, rep
                          else 'Без амортизации' if amortization is False else 'Условия амортизации не загружены')
             elif report_key == 'dividends':
                 dates = set(reference_info.get('dividends', ()))
-                dates.update(str(event.get('date', ''))[:10] for data in snapshots.values()
-                             for event in data.get('operations', ())
-                             if event.get('type') in ('OPERATION_TYPE_DIVIDEND','OPERATION_TYPE_DIV_EXT')
-                             and event.get('state') == 'OPERATION_STATE_EXECUTED'
-                             and (uid and event.get('instrumentUid') == uid or figi and event.get('figi') == figi)
-                             and str(event.get('date', ''))[:10])
+                dates.update(dividend_dates_by_uid.get(uid, ()))
+                dates.update(dividend_dates_by_figi.get(figi, ()))
                 covered = bool(reference_info.get('dividend_checked')) and reference_info.get('dividend_history_complete', True)
                 label = dividend_status(dates, as_of, covered=covered)
             elif report_key in ('offers', 'coupon'):
@@ -560,7 +564,9 @@ def bank_asset_report(dataset, model, *, account, kind, pricing, slice_name, rep
                                         note=notes, identity=identity, detail_amount=detail_amount,
                                         detail_label=detail_label,
                                         change=change if instrument_type in ('bond', 'share', 'etf') else None,
-                                        cost_basis=cost, count=count, ticker=str(ticker or ''), next_event=next_event))
+                                        cost_basis=cost, count=count, ticker=str(ticker or ''), next_event=next_event,
+                                        asset_kind=next((kind for kind, broker_kind in LEDGER_KINDS.items()
+                                                         if broker_kind == instrument_type), '')))
     if report_key in ('assets', 'accounts', 'currency') and kind in ('all', 'cash') and pricing != 'cost':
         for bank_account in selected:
             snapshot = snapshots.get(bank_account['id'], {})

@@ -327,6 +327,7 @@ class SnapshotData:
 
     def bank_outlook(self, bank, account, year, groups, *, as_of=None, include_due=False):
         from features.portfolio.bank_view import quantity
+        from features.portfolio.instrument_terms import scheduled_coupons
 
         today = as_of or self.today
         holdings = {}
@@ -342,7 +343,9 @@ class SnapshotData:
                 continue
             payout = 'Купон' if position.get('instrumentType') == 'bond' else 'Дивиденд'
             name = bank.instrument_name(position.get('ticker'), position.get('figi'), groups)
-            for payment, currency, one, fix in schedule.get('events', ()):
+            reference = getattr(bank, 'security_reference', {}).get(uid, {})
+            events = scheduled_coupons(schedule, reference) if payout == 'Купон' else schedule.get('events', ())
+            for payment, currency, one, fix in events:
                 day = date.fromisoformat(payment)
                 if day.year != year or (day < today and not include_due):
                     continue

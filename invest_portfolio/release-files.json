@@ -120,6 +120,7 @@
     "features/portfolio/heatmap_market.py",
     "features/portfolio/historical_market.py",
     "features/portfolio/instrument_history.py",
+    "features/portfolio/instrument_terms.py",
     "features/portfolio/managed_broker.py",
     "features/portfolio/option_history.py",
     "features/portfolio/performance_reports.py",

@@ -2,7 +2,7 @@
 from datetime import datetime
 from decimal import Decimal
 
-from .bank_view import bank_money, quantity
+from .bank_view import bank_money, futures_terms, quantity
 
 
 def cash_quotes(position, quote, reference):
@@ -38,13 +38,10 @@ def live_mark(dataset, account, position, quotes):
             return None
     if position.get('instrumentType') == 'futures':
         terms = dataset.snapshots.get(account, {}).get('future_quotes', {}).get(uid, {})
-        if 'increment' not in terms or 'step_value' not in terms:
-            return None
-        increment, step = Decimal(terms['increment']), Decimal(terms['step_value'])
-        if increment <= 0 or step <= 0:
+        _, factor = futures_terms(terms)
+        if factor is None:
             return None
         _, current, previous, closed = quote
-        factor = step / increment
         prices = current * factor, previous * factor if previous is not None else None, closed
     else:
         prices = cash_quotes(position, quote, dataset.security_reference.get(uid, {}))

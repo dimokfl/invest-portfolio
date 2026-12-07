@@ -11,9 +11,10 @@ from PyQt6.QtWidgets import (
     QTabBar, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-from features.portfolio.bank_view import (BankDataset, CLASSES, EVENT_TYPES, FUNDING, LEDGER_KINDS,
+from features.portfolio.bank_view import (BankDataset, CLASSES, COMPARABLE_INSTRUMENTS, EVENT_TYPES, FUNDING, LEDGER_KINDS,
                                          MARGIN_TYPES, PAYOUTS, ZERO, bank_money, position_valuation, quantity)
 from features.portfolio.position_market import live_mark
+from features.portfolio.instrument_terms import next_coupon_details, parse_day
 from features.portfolio.report_catalog import CASH_CLASS
 from shared.instrument_search import prefix_match
 from ui.account_labels import account_label
@@ -32,7 +33,7 @@ from ui.responsive_tables import ReportHeader, ReportTableItem, center_report_ro
 ASSET_KINDS = {bank: ledger for ledger, bank in LEDGER_KINDS.items()}
 ASSET_FIELDS = {
     'bond': (('maturity_date', 'Погашение'), ('rating', 'Рейтинг'),
-             ('coupon_rub', 'Купон, ₽'), ('coupon_percent', 'Купон, %')),
+             ('coupon_rub', 'Ближайший купон'), ('coupon_percent', 'Ставка купона, %')),
     'futures': (('expiry_date', 'Экспирация'), ('direction', 'Позиция')),
     'option': (('option_type', 'Тип опциона'), ('strike', 'Страйк'), ('expiry_date', 'Экспирация'),
                ('direction', 'Позиция')),
@@ -43,6 +44,7 @@ TRADES = {'OPERATION_TYPE_BUY': 'Покупка', 'OPERATION_TYPE_BUY_CARD': 'П
           'OPERATION_TYPE_FUTURE_EXPIRATION': 'Экспирация', 'OPERATION_TYPE_OPTION_EXPIRATION': 'Экспирация'}
 DIVIDENDS_AND_COUPONS = {key: label for key, label in EVENT_TYPES.items() if label in PAYOUTS}
 SORT_VALUES = ReportTableItem.SORT_VALUES
+PURCHASE_PERCENT_COLUMN = 13
 POSITION_TYPE = {'bond': 'Облигация', 'share': 'Акция', 'futures': 'Фьючерс',
                  'option': 'Опцион', 'etf': 'Фонд', 'currency': 'Валюта'}
 
@@ -150,7 +152,7 @@ class BankWorkspace(QWidget):
                               ('option', 'Опционы', 'option'), ('etf', 'Фонды', 'fund'))
         for _, name, glyph in self.asset_choices:
             self.asset_tabs.addTab(icon(glyph, self.theme), name)
-        self.asset_tabs.currentChanged.connect(self.render)
+        self.asset_tabs.currentChanged.connect(self._show_asset_register)
         root.addWidget(self.asset_tabs)
         controls = QHBoxLayout()
         self.account = BelowComboBox()
@@ -254,11 +256,11 @@ class BankWorkspace(QWidget):
         self.position_title = text_label('Позиция', 'CpConnectionTitle')
         heading = QHBoxLayout()
         heading.setSpacing(10)
-        heading.addWidget(self.position_title, 1)
         self.position_logo = QLabel()
         self.position_logo.setFixedSize(64, 64)
         self.position_logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
         heading.addWidget(self.position_logo, 0, Qt.AlignmentFlag.AlignTop)
+        heading.addWidget(self.position_title, 1)
         detail_layout.addLayout(heading)
         self.position_label = text_label('', 'Muted')
         self.position_values = text_label('', 'CpBankPositionValues')
@@ -647,6 +649,10 @@ class BankWorkspace(QWidget):
             return date(index // 12, index % 12 + 1, 1)
         return None
 
+    def _show_asset_register(self, _index):
+        self.render()
+        self.positions.horizontalScrollBar().setValue(0)
+
     def render(self, *_):
         catalogue = self.screen == 'portfolio' and not self.embedded
         key = None if catalogue else self.account.currentData()
@@ -835,9 +841,23 @@ class BankWorkspace(QWidget):
         rows, details, sizing_rows, sort_values, suggestions = [], [], [], [], []
         comparable = self.dataset.purchase_comparison(key, asset)
         fields = ASSET_FIELDS.get(asset, ())
+        split_purchase_result = asset in ('bond', 'share')
         state = self.position_state.currentData()
         records = [(account, position) for account, position in self.dataset.position_records(key, asset)
                    if position.get('instrumentType') != 'currency' and quantity(position.get('quantity')) != ZERO] if state != 'archive' else []
+        use_purchase_weight = self.screen == 'portfolio'
+        purchase_total = ZERO
+        purchase_weights = {}
+        if use_purchase_weight:
+            for _, position in records:
+                if position.get('instrumentType') not in COMPARABLE_INSTRUMENTS:
+                    continue
+                currency, average = bank_money(position.get('averagePositionPrice'))
+                count = quantity(position.get('quantity'))
+                if currency == 'RUB' and average is not None and average > ZERO and count and count > ZERO:
+                    basis = average * count
+                    purchase_weights[id(position)] = basis
+                    purchase_total += basis
         futures = {(account['id'], position.get('instrumentUid')):
                    self.dataset.futures_quote(account['id'], position)
                    for account, position in records if position.get('instrumentType') == 'futures'}
@@ -847,6 +867,8 @@ class BankWorkspace(QWidget):
             records.extend(self.dataset.archived_positions(key, asset))
         for account, position in records:
             kind = position.get('instrumentType')
+            uid = position.get('instrumentUid')
+            reference = self.dataset.security_reference.get(uid, {})
             qty = quantity(position.get('quantity'))
             identity = position.get('figi') or position.get('instrumentUid') or '—'
             ticker = position.get('ticker') or tickers.get(position.get('instrumentUid')) or identity
@@ -858,7 +880,23 @@ class BankWorkspace(QWidget):
             name = next(iter(names)) if len(names) == 1 else self.dataset.instrument_name(ticker, identity, ())
             metadata = dict(next(iter(aliases))[1]) if len(aliases) == 1 else {}
             spec = self.derivative_spec(account['id'], position)
-            name = spec.get('name') or self.dataset.security_reference.get(position.get('instrumentUid'), {}).get('name') or name
+            name = spec.get('name') or reference.get('name') or name
+            if kind == 'bond' and asset == 'bond':
+                metadata.pop('coupon_rub', None)
+                metadata.pop('coupon_percent', None)
+                maturity = parse_day(reference.get('maturity'))
+                if maturity:
+                    metadata['maturity_date'] = f'{maturity:%d.%m.%Y}'
+                schedule = self.dataset.snapshots.get(account['id'], {}).get('payout_schedules', {}).get(uid, {})
+                if coupon := next_coupon_details(self.today(), schedule, reference):
+                    payment, currency, per_bond, rate = coupon
+                    payment_text = ('сумма не объявлена' if per_bond is None
+                                    else amount(per_bond, '₽' if currency == 'RUB' else currency))
+                    metadata['coupon_rub'] = f'{payment:%d.%m.%Y} · {payment_text}'
+                    if rate is not None:
+                        metadata['coupon_percent'] = f'{rate:.4f}'.rstrip('0').rstrip('.').replace('.', ',') + ' %'
+                    elif reference.get('floating') is True:
+                        metadata['coupon_percent'] = 'Плавающая'
             for source, target in (('expiry', 'expiry_date'), ('optionType', 'option_type'),
                                    ('basicAsset', 'base_asset')):
                 if spec.get(source):
@@ -872,8 +910,12 @@ class BankWorkspace(QWidget):
                 metadata['direction'] = 'Длинная' if qty > 0 else 'Короткая'
             value, cost, change, percent = position_valuation(position)
             unit = money_unit(position.get('currentPrice'))
-            weight = (value / comparable.current * 100
-                      if unit == '₽' and change is not None and qty > 0 and comparable.current > 0 else None)
+            if use_purchase_weight:
+                basis = purchase_weights.get(id(position))
+                weight = basis / purchase_total * 100 if basis is not None else None
+            else:
+                weight = (value / comparable.current * 100
+                          if unit == '₽' and change is not None and qty > 0 and comparable.current > 0 else None)
             day_text, day_result, _ = self.daily_display(account['id'], position)
             price = bank_money(position.get('currentPrice'))[1]
             average = bank_money(position.get('averagePositionPrice'))[1]
@@ -899,16 +941,22 @@ class BankWorkspace(QWidget):
                 change, percent = self.dataset.futures_entry_change(position, value, cost)
                 snapshot_exposure = quote[2] if quote else None
                 weight = (snapshot_exposure / gross * 100 if snapshot_exposure is not None and gross
-                          and len(selected) == len(observed) else None)
+                          and len(selected) == len(observed) and (asset == 'futures' or not use_purchase_weight)
+                          else None)
             valuation_suffix = (' · эксп.' if kind == 'futures' and asset is None else
                                 ' · премия' if kind == 'option' and asset is None else '')
+            if split_purchase_result:
+                purchase_text = '—' if change is None else signed(change, ' ' + unit)
+            else:
+                purchase_text = change_text(change, percent, unit)
+            percent_text = '—' if percent is None else signed(percent, ' %')
             row = (name, account_label(account['name']), CLASSES.get(kind, ('Прочие',))[0],
                          'Закрыта' if position.get('archived') else '—' if qty is None else f'{qty.normalize():f}'.replace('.', ','),
                          price_text, amount(value, unit) + (valuation_suffix if value is not None else ''),
                          average_text,
                          amount(cost, '₽' if kind == 'futures' else money_unit(position.get('averagePositionPrice'))) + (valuation_suffix if cost is not None else ''),
-                         day_text, change_text(change, percent, unit),
-                         str(len(sizing_rows) + 1), ticker, amount(weight, '%'),
+                         day_text, purchase_text,
+                         str(len(sizing_rows) + 1), ticker, amount(weight, '%'), percent_text,
                          *(metadata.get(field, '—') for field, _ in fields))
             sizing_rows.append(row)
             suggestions.append((name, ticker, identity))
@@ -921,7 +969,8 @@ class BankWorkspace(QWidget):
                     'legs': [{'raw': {**metadata, 'brand': position.get('brand')}}]}
             details.append((account['id'], position, ticker, logo))
             sort_values.append({3: qty, 4: price, 5: value, 6: average,
-                                7: cost, 8: day_result, 9: change, 10: len(sizing_rows), 12: weight})
+                                7: cost, 8: day_result, 9: change, 10: len(sizing_rows), 12: weight,
+                                PURCHASE_PERCENT_COLUMN: percent})
         self.search.set_choices(suggestions)
         old = self.positions.currentItem()
         old_details = old.data(0, Qt.ItemDataRole.UserRole) if old else None
@@ -930,22 +979,35 @@ class BankWorkspace(QWidget):
         columns = ('Бумага', 'Счёт', 'Класс', 'Кол-во', 'Цена',
                    {'futures': 'Экспозиция', 'option': 'Текущая\nпремия'}.get(asset, 'Стоимость'),
                    'Средняя\nцена входа', {'futures': 'Экспозиция\nвхода', 'option': 'Премия\nпри входе'}.get(asset, 'Стоимость\nпокупки'),
-                   'За день', 'С входа' if asset in ('option', 'futures') else 'С покупки / входа' if asset is None else 'С покупки',
-                   '№', 'Тикер / код', 'Доля фьючерсов, %' if asset == 'futures' else 'Доля, %',
-                   *(title for _, title in fields))
+                   'За день', 'С покупки,\nсумма' if split_purchase_result else
+                   'С входа' if asset in ('option', 'futures') else 'С покупки / входа' if asset is None else 'С покупки',
+                   '№', 'Тикер / код', 'Доля фьючерсов, %' if asset == 'futures' else
+                   'Доля покупки, %' if use_purchase_weight else 'Доля, %',
+                   'С покупки, %', *(title for _, title in fields))
         header = self.positions.header()
         sort_column, sort_order = header.sortIndicatorSection(), header.sortIndicatorOrder()
+        layout_changed = self.positions.headerItem().text(9) != columns[9]
         self.positions.setSortingEnabled(False)
         self.fill(self.positions, columns, rows, details, sort_values)
         header.setStretchLastSection(False)
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.moveSection(header.visualIndex(10), 0)
+        if split_purchase_result:
+            header.moveSection(header.visualIndex(9), 2)
+            header.moveSection(header.visualIndex(PURCHASE_PERCENT_COLUMN), 2)
+        else:
+            header.moveSection(header.visualIndex(PURCHASE_PERCENT_COLUMN), PURCHASE_PERCENT_COLUMN)
+            header.moveSection(header.visualIndex(9), 10)
+        self.positions.headerItem().setData(PURCHASE_PERCENT_COLUMN, Qt.ItemDataRole.InitialSortOrderRole,
+                                           Qt.SortOrder.AscendingOrder.value)
         detailed = self.density.currentData()
         self.positions.setProperty('detailedHoldingsRegister', bool(detailed))
+        self.positions.setProperty('purchaseSortColumns', split_purchase_result)
         for column, heading in enumerate(columns):
             alignment = Qt.AlignmentFlag.AlignLeft if column == 0 else Qt.AlignmentFlag.AlignHCenter
             self.positions.headerItem().setTextAlignment(column, alignment | Qt.AlignmentFlag.AlignVCenter)
             self.positions.setColumnHidden(column, column == 11 or (column == 2 and asset is not None)
+                                           or (column == PURCHASE_PERCENT_COLUMN and not split_purchase_result)
                                            or (not detailed and column not in (0, 1, 3, 4, 5, 10)))
             width = max((self.positions.fontMetrics().horizontalAdvance(row[column]) for row in sizing_rows), default=0)
             heading_width = max(header.fontMetrics().horizontalAdvance(line) for line in heading.splitlines())
@@ -958,7 +1020,8 @@ class BankWorkspace(QWidget):
             for column in range(len(columns)):
                 alignment = Qt.AlignmentFlag.AlignLeft if column == 0 else Qt.AlignmentFlag.AlignHCenter
                 item.setTextAlignment(column, alignment | Qt.AlignmentFlag.AlignVCenter)
-            for column, change in ((8, day_change), (9, since_purchase)):
+            for column, change in ((8, day_change), (9, since_purchase),
+                                   (PURCHASE_PERCENT_COLUMN, sort_values[index][PURCHASE_PERCENT_COLUMN])):
                 if change:
                     item.setForeground(column, QColor(TOKENS[self.theme]['positive' if change > 0 else 'negative']))
             if position.get('instrumentType') == 'futures':
@@ -974,9 +1037,21 @@ class BankWorkspace(QWidget):
         self.positions.headerItem().setToolTip(5, 'Цена в снимке × количество. Для облигаций без НКД.')
         self.positions.headerItem().setToolTip(8, 'Изменение за день в деньгах и процентах. Знак ≈ обозначает оценку процента по дневной сумме Т-Банка и стоимости позиции.')
         self.positions.headerItem().setToolTip(9, 'Изменение оценки остатка относительно средней цены покупки. Без выплат, комиссий и НКД.')
-        self.positions.headerItem().setToolTip(12, 'Доля от текущей оценки сопоставимых рублёвых позиций. Для фьючерсов — доля в сумме абсолютных экспозиций фьючерсов.')
-        for index, _ in enumerate(fields, 13):
+        self.positions.headerItem().setToolTip(
+            PURCHASE_PERCENT_COLUMN, 'Изменение оценки текущей позиции в процентах от стоимости покупки. '
+            'Нажмите, чтобы отсортировать от падения к росту. Повторное нажатие меняет порядок.')
+        weight_note = ('Доля в сумме абсолютных экспозиций открытых фьючерсов.' if asset == 'futures' else
+                       'Доля в известной рублёвой стоимости покупки открытых позиций выбранного класса и счёта.'
+                       if use_purchase_weight else 'Доля от текущей оценки сопоставимых рублёвых позиций.')
+        self.positions.headerItem().setToolTip(12, weight_note)
+        for index, _ in enumerate(fields, PURCHASE_PERCENT_COLUMN + 1):
             self.positions.headerItem().setToolTip(index, 'Параметры инструмента из сохранённого справочника и текущего снимка.')
+        if asset == 'bond':
+            self.positions.headerItem().setToolTip(
+                PURCHASE_PERCENT_COLUMN + 3,
+                'Дата ближайшей выплаты и опубликованная сумма на одну облигацию в валюте выплаты.')
+            self.positions.headerItem().setToolTip(
+                PURCHASE_PERCENT_COLUMN + 4, 'Опубликованная годовая ставка для ближайшей выплаты.')
         selected_row = next((i for i, detail in enumerate(details) if self._position_key(detail) == old_key), 0)
         selected_item = self.positions.topLevelItem(selected_row) if old_key else None
         if sort_column < 0 or sort_column >= len(columns) or self.positions.isColumnHidden(sort_column):
@@ -984,6 +1059,8 @@ class BankWorkspace(QWidget):
         header.setSortIndicator(sort_column, sort_order)
         self.positions.setSortingEnabled(True)
         self.positions.setCurrentItem(selected_item or self.positions.topLevelItem(0))
+        if layout_changed:
+            self.positions.horizontalScrollBar().setValue(0)
         self.positions.blockSignals(blocked)
         if hasattr(self.positions, 'companion_columns'):
             self.positions.companion_columns.schedule()
@@ -998,7 +1075,10 @@ class BankWorkspace(QWidget):
         return account, identity
 
     def derivative_spec(self, account, position):
-        return self.dataset.snapshots.get(account, {}).get('derivative_specs', {}).get(position.get('instrumentUid'), {})
+        uid = position.get('instrumentUid')
+        snapshot = self.dataset.snapshots.get(account, {}).get('derivative_specs', {}).get(uid, {})
+        reference = self.dataset.security_reference.get(uid, {}).get('derivative', {})
+        return {**snapshot, **reference}
 
     def _logos_available(self, _):
         if self.positions.isVisible() and not self.logo_timer.isActive():
@@ -1175,7 +1255,10 @@ class BankWorkspace(QWidget):
         self.set_tone(self.position_daily, daily)
         change = item.data(0, SORT_VALUES)[9]
         holding_label = {'futures': 'С входа', 'option': 'С открытия'}.get(kind, 'С покупки')
-        self.position_purchase_change.setText(f'{holding_label} · {item.text(9)}')
+        holding_text = item.text(9)
+        if change is not None and self.positions.property('purchaseSortColumns'):
+            holding_text += f' / {item.text(PURCHASE_PERCENT_COLUMN)}'
+        self.position_purchase_change.setText(f'{holding_label} · {holding_text}')
         self.position_purchase_change.setToolTip(item.toolTip(9))
         self.set_tone(self.position_purchase_change, change)
         self.position_title.setToolTip(f'{item.text(0)} · {ticker}' if ticker != item.text(0) else ticker)

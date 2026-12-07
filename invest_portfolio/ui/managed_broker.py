@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import (
 )
 
 from features.portfolio.cash_balances import money
+from features.portfolio.bank_view import futures_terms
 from features.portfolio.managed_broker import BrokerSetupError, RefreshProgress
 from ui.horizon import TOKENS
 
@@ -27,6 +28,15 @@ def amount(raw):
         return f'{value:f} {unit}'
     except (AttributeError, ArithmeticError, ValueError, TypeError):
         return '—'
+
+
+def snapshot_asset_price(position, future_quotes):
+    if position.get('instrumentType') == 'futures':
+        quote = future_quotes.get(position.get('instrumentUid'), {})
+        points, _ = futures_terms(quote)
+        if points is not None and points > 0:
+            return f'{points:f} пт'
+    return amount(position.get('currentPrice'))
 
 
 class BrokerTask(QThread):
@@ -502,7 +512,7 @@ class ManagedBrokerPanel(QWidget):
             (entry.get('ticker') or entry.get('figi') or '—',
              {'bond': 'Облигация', 'share': 'Акция', 'etf': 'Фонд', 'futures': 'Фьючерс',
               'option': 'Опцион', 'currency': 'Валюта'}.get(entry.get('instrumentType'), '—'),
-             self.quantity(entry.get('quantity')), amount(entry.get('currentPrice')))
+             self.quantity(entry.get('quantity')), snapshot_asset_price(entry, snapshot.get('future_quotes', {})))
             for entry in snapshot['portfolio'].get('positions', ())
         ])
         self.fill('cash', [

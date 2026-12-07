@@ -1,19 +1,23 @@
 """Companion heatmap of the selected class of current broker positions."""
 from collections import Counter
 from datetime import datetime, timedelta
+from html import escape
 from sqlite3 import Error as SQLiteError
 
-from PyQt6.QtCore import QObject, QRunnable, QRectF, QThreadPool, QTimer, Qt, pyqtSignal
+from PyQt6.QtCore import QObject, QRunnable, QRect, QRectF, QSignalBlocker, QThreadPool, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPen
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
+from features.company_logos import saved_base_asset
 from features.portfolio.bank_view import CLASSES, MOSCOW_TIME
 from features.portfolio.heatmap import current_opening, position_tiles, treemap
 from features.portfolio._cash40.tinvest_readonly import BrokerReadError
 from ui.account_labels import account_label
 from ui.companion_reports import amount, font
+from ui.company_branding import issuer_icon
 from ui.dropdown import BelowComboBox
 from ui.horizon import TOKENS
+from ui.instrument_search import InstrumentCombo
 
 
 PERIODS = {'day': 'За день', 'holding': 'С покупки'}
@@ -56,18 +60,27 @@ def movement(tile):
 class TileCanvas(QWidget):
     selected = pyqtSignal(int)
 
-    def __init__(self):
+    def __init__(self, branding=None):
         super().__init__()
         self.tiles = []
         self.boxes = []
         self.active = None
         self.total = 0
         self.theme = 'companion_light'
+        self.branding = branding
+        self.asset_kind = None
+        self.base_assets = {}
+        if branding is not None:
+            branding.changed.connect(self._logo_changed)
         self.period = 'day'
         self.setMinimumHeight(360)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
         self.setAccessibleName('Карта текущих позиций. Стрелки выбирают бумагу.')
+
+    def _logo_changed(self, _key):
+        if self.isVisible():
+            self.update()
 
     def set_tiles(self, tiles):
         current = self.tiles[self.active] if self.active is not None else None
@@ -135,12 +148,25 @@ class TileCanvas(QWidget):
                 width -= share_width + 6
             if width <= 0:
                 continue
+            left = box.left()
+            if index == 0 and self.asset_kind and width >= 60 and box.height() >= line_height:
+                artwork = issuer_icon(self.branding, {
+                    'name': tile.name, 'ticker': tile.ticker, 'kind': self.asset_kind,
+                    'base_asset': self.base_assets.get(tile.instrument),
+                }, self.theme)
+                size = line_height - 2
+                artwork.paint(painter, QRect(int(left), int(top) + 1, size, size))
+                left += size + 4
+                width -= size + 4
             name_size = 16 if roomy else 14 if box.width() >= 100 else 12
             font(painter, number_size if index else name_size, not index)
+            if index == 2 and tile.change:
+                painter.setPen(QColor('#C6F8D1' if tile.change > 0 else '#FFE0E0'))
             line = painter.fontMetrics().elidedText(value, Qt.TextElideMode.ElideRight, int(width))
-            painter.drawText(QRectF(box.left(), top, width, line_height), align | Qt.AlignmentFlag.AlignLeft, line)
+            painter.drawText(QRectF(left, top, width, line_height), align | Qt.AlignmentFlag.AlignLeft, line)
         if show_share:
             font(painter, number_size)
+            painter.setPen(QColor('#FFFFFF'))
             painter.drawText(QRectF(box.left(), share_top, box.width(), line_height),
                              align | Qt.AlignmentFlag.AlignRight, share)
 
@@ -169,7 +195,7 @@ class TileCanvas(QWidget):
 
 
 class PortfolioHeatmap(QWidget):
-    def __init__(self):
+    def __init__(self, branding=None):
         super().__init__()
         self.dataset = None
         self.groups = ()
@@ -199,15 +225,24 @@ class PortfolioHeatmap(QWidget):
         self.basis = QLabel()
         self.basis.setWordWrap(True)
         self.basis.setObjectName('CpHoldingMuted')
-        root.addWidget(self.basis)
-        self.chart = TileCanvas()
+        caption = QHBoxLayout()
+        caption.addWidget(self.basis, 2)
+        self.position_picker = InstrumentCombo()
+        self.position_picker.setAccessibleName('Позиция на тепловой карте')
+        self.position_picker.setMinimumContentsLength(16)
+        self.position_picker.setSizeAdjustPolicy(BelowComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.position_picker.currentIndexChanged.connect(self._select_position)
+        caption.addWidget(self.position_picker, 1)
+        root.addLayout(caption)
+        self.chart = TileCanvas(branding)
         self.chart.selected.connect(self.show_tile)
         root.addWidget(self.chart, 1)
         self.detail = QLabel()
-        self.detail.setTextFormat(Qt.TextFormat.PlainText)
+        self.detail.setTextFormat(Qt.TextFormat.RichText)
         self.detail.setWordWrap(True)
         self.detail.setMinimumHeight(48)
         root.addWidget(self.detail)
+        self.set_positions([])
         self.coverage = QLabel()
         self.coverage.setTextFormat(Qt.TextFormat.PlainText)
         self.coverage.setWordWrap(True)
@@ -229,6 +264,8 @@ class PortfolioHeatmap(QWidget):
     def set_theme(self, theme):
         self.chart.theme = theme
         self.chart.update()
+        if self.chart.active is not None:
+            self.show_tile(self.chart.active)
 
     def set_source(self, dataset, groups, fx_book):
         self.dataset, self.groups, self.fx_book = dataset, groups, fx_book
@@ -242,6 +279,35 @@ class PortfolioHeatmap(QWidget):
         self.account.blockSignals(blocked)
         self.refresh()
 
+    def set_positions(self, tiles):
+        self.chart.set_tiles(tiles)
+        names = [f'{tile.name} · {tile.ticker}' if tile.ticker and tile.ticker != tile.name else tile.name
+                 for tile in tiles]
+        with QSignalBlocker(self.position_picker):
+            existing = [self.position_picker.itemText(i) for i in range(1, self.position_picker.count())]
+            if names != existing or not self.position_picker.count():
+                self.position_picker.clear()
+                self.position_picker.addItem('Выберите позицию')
+                self.position_picker.addItems(names)
+            self.position_picker.setEnabled(bool(names))
+            self.position_picker.setCurrentIndex(0 if self.chart.active is None else self.chart.active + 1)
+        if self.chart.active is None:
+            self.detail.clear()
+            self.detail.setAccessibleName('')
+            self.chart.setAccessibleDescription('')
+        else:
+            self.show_tile(self.chart.active)
+
+    def _select_position(self, index):
+        if index > 0:
+            self.chart.select(index - 1)
+        elif self.chart.active is not None:
+            self.chart.active = None
+            self.chart.update()
+            self.detail.clear()
+            self.detail.setAccessibleName('')
+            self.chart.setAccessibleDescription('')
+
     def refresh(self, *_):
         kind, account = self.kind.currentData(), self.account.currentData()
         period = self.period.currentData()
@@ -254,7 +320,12 @@ class PortfolioHeatmap(QWidget):
                             live_prices=self.live_prices)
                            if self.dataset else ([], []))
         self.chart.period = period
-        self.chart.set_tiles(tiles)
+        self.chart.asset_kind = {'share': 'stock', 'bond': 'bond', 'etf': 'fund',
+                                 'option': 'option', 'futures': 'future'}.get(kind)
+        self.chart.base_assets = ({tile.instrument: saved_base_asset(self.dataset, tile.instrument[0])
+                                   for tile in tiles if tile.instrument}
+                                  if self.chart.asset_kind in ('future', 'option') else {})
+        self.set_positions(tiles)
         valuation = {'futures': 'Экспозиция', 'option': 'Оценка премии'}.get(kind, 'Рыночная стоимость')
         text = f'{valuation} · {len(tiles)} поз. · {amount(self.chart.total)} · {PERIODS[period]}'
         self.basis.setToolTip('Серый — цена для сравнения недоступна. '
@@ -267,9 +338,6 @@ class PortfolioHeatmap(QWidget):
             if cash:
                 text += ' · ' + ' / '.join(cash)
         self.basis.setText(text)
-        self.detail.clear()
-        if self.chart.active is not None:
-            self.show_tile(self.chart.active)
         if not self.dataset:
             self.coverage.setText('Для тепловой карты нужны сохранённые позиции Т-Банка.')
             self.coverage.setToolTip('')
@@ -290,12 +358,23 @@ class PortfolioHeatmap(QWidget):
         self.coverage.setToolTip('')
 
     def show_tile(self, index):
-        text = self.chart.describe(index)
-        instrument = self.chart.tiles[index].instrument
+        tile = self.chart.tiles[index]
+        plain = self.chart.describe(index).splitlines()
+        instrument = tile.instrument
         if self.dataset is not None and instrument is not None:
             opening = current_opening(self.dataset, self.account.currentData(), instrument)
-            text += f'\nОткрытие текущей позиции · {opening:%d.%m.%Y}' if opening else '\nОткрытие текущей позиции · —'
-        self.detail.setText(text)
+            plain.append(f'Открытие текущей позиции · {opening:%d.%m.%Y}' if opening
+                         else 'Дата открытия не подтверждена историей выбранных счетов')
+        description = '. '.join(plain)
+        self.chart.setAccessibleDescription(description)
+        self.detail.setAccessibleName(description)
+        with QSignalBlocker(self.position_picker):
+            self.position_picker.setCurrentIndex(index + 1)
+        lines = [escape(line) for line in plain]
+        if tile.change:
+            color = TOKENS[self.chart.theme]['positive' if tile.change > 0 else 'negative']
+            lines[2] = f'<span style="color:{color}">{lines[2]}</span>'
+        self.detail.setText('<br>'.join(lines))
 
     def prior_rates(self, kind, period, today):
         if kind != 'currency' or period == 'holding':

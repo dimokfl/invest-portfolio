@@ -8,6 +8,7 @@ from time import monotonic
 
 from ._cash40.tinvest_readonly import BrokerReadError
 from .bank_view import bank_money
+from .instrument_terms import coupon_amounts, coupon_event_terms, derivative_terms
 
 CACHE = 'security-reference.sqlite'
 DIVIDEND_START = date(1990, 1, 1)
@@ -19,6 +20,11 @@ DIVIDEND_PAUSED = 'Дивидендные · пауза'
 DIVIDEND_NONE = 'Недивидендные'
 DIVIDEND_UNCHECKED = 'История дивидендов не загружена'
 UID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', re.I)
+DERIVATIVES = {'futures': 'FutureBy', 'option': 'OptionBy'}
+
+
+def valid_uid(uid):
+    return isinstance(uid, str) and UID.fullmatch(uid) is not None
 
 
 def text(field):
@@ -41,7 +47,7 @@ def bond_info(row):
     for target, source in (('amortization', 'amortizationFlag'), ('floating', 'floatingCouponFlag')):
         if isinstance(row.get(source), bool):
             info[target] = row[source]
-    info.update({key: name for key, field in (('name','name'), ('sector','sector'), ('isin','isin'), ('ticker','ticker'))
+    info.update({key: name for key, field in (('name','name'), ('sector','sector'), ('isin','isin'), ('ticker','ticker'), ('figi','figi'))
                  if (name := text(row.get(field)))})
     if maturity := day(row.get('maturityDate')):
         info['maturity'] = maturity.isoformat()
@@ -121,14 +127,50 @@ def publish(directory, entries):
                        ((uid, json.dumps(values, ensure_ascii=False)) for uid, values in entries.items()))
 
 
+def register(positions, saved, today):
+    """Register new holdings before trying any network request."""
+    return {
+        uid: {**saved.get(uid, {}), 'kind': kind,
+              'first_seen': saved.get(uid, {}).get('first_seen') or today.isoformat()}
+        for uid, kind in positions if valid_uid(uid)
+        and (saved.get(uid, {}).get('kind') != kind or not saved.get(uid, {}).get('first_seen'))
+    }
+
+
+def pending_names(uids, saved, today):
+    cutoff = today - timedelta(days=6)
+    return [uid for uid in dict.fromkeys(uids) if valid_uid(uid) and not saved.get(uid, {}).get('name')
+            and (day(saved.get(uid, {}).get('name_attempt')) or date.min) < cutoff]
+
+
+def reference_jobs(positions, saved, today):
+    cutoff = today - timedelta(days=6)
+    pending = []
+    for uid, kind in positions:
+        if not valid_uid(uid):
+            continue
+        current = saved.get(uid, {})
+        if kind == 'bond':
+            if ((day(current.get('bond_checked')) or date.min) < cutoff
+                    and day(current.get('bond_attempt')) != today):
+                pending.append((current.get('bond_attempt', ''), uid, 'bond'))
+            if 'coupon_amounts' not in current or (day(current.get('coupon_checked')) or date.min) < cutoff:
+                pending.append((current.get('coupon_checked', ''), uid, 'coupon'))
+            if day(current.get('coupon_terms_attempt')) != today:
+                pending.append((current.get('coupon_terms_attempt', ''), uid, 'coupon_terms'))
+        if kind == 'share' and ('dividend_amounts' not in current or
+                                (day(current.get('dividend_checked')) or date.min) < cutoff):
+            pending.append((current.get('dividend_checked', ''), uid, 'share'))
+        if (kind in DERIVATIVES and not current.get('derivative', {}).get('expiry')
+                and day(current.get('derivative_attempt')) != today):
+            pending.append((current.get('derivative_attempt', ''), uid, kind))
+    return pending
+
+
 def collect(reader, positions, saved, today, *, name_uids=()):
     fresh = {}
-    uids = {uid: kind for uid, kind in positions if UID.fullmatch(uid)}
-    cutoff = today - timedelta(days=6)
-    pending_names = [uid for uid in dict.fromkeys(name_uids) if UID.fullmatch(uid)
-                     and not saved.get(uid, {}).get('name')
-                     and (day(saved.get(uid, {}).get('name_attempt')) or date.min) < cutoff]
-    for uid in pending_names[:8]:
+    uids = {uid: kind for uid, kind in positions if valid_uid(uid)}
+    for uid in pending_names(name_uids, saved, today)[:8]:
         if monotonic() >= reader._deadline - 2:
             return fresh
         info = {**saved.get(uid, {}), 'name_attempt': today.isoformat()}
@@ -148,9 +190,10 @@ def collect(reader, positions, saved, today, *, name_uids=()):
                     info['ticker'] = ticker
                 if isin:
                     info['isin'] = isin
+                if figi:
+                    info['figi'] = figi
         fresh[uid] = info
-    needed = {uid for uid, kind in uids.items() if kind == 'bond' and
-              (day(saved.get(uid, {}).get('bond_checked')) or date.min) < cutoff}
+    needed = {uid for _, uid, kind in reference_jobs(uids.items(), saved, today) if kind == 'bond'}
     if needed:
         try:
             reply = reader._read('InstrumentsService/Bonds', {'instrumentStatus':'INSTRUMENT_STATUS_BASE'})
@@ -163,16 +206,7 @@ def collect(reader, positions, saved, today, *, name_uids=()):
             if isinstance(row, dict) and row.get('uid') in needed:
                 fresh[row['uid']] = {**fresh.get(row['uid'], saved.get(row['uid'], {})), **bond_info(row),
                                      'bond_checked': today.isoformat()}
-    pending = []
-    for uid, kind in uids.items():
-        current = fresh.get(uid, saved.get(uid, {}))
-        if uid in needed and uid not in fresh:
-            pending.append((current.get('bond_attempt', ''), uid, 'bond'))
-        if kind == 'bond' and (day(current.get('coupon_checked')) or date.min) < cutoff:
-            pending.append((current.get('coupon_checked', ''), uid, 'coupon'))
-        if kind == 'share' and ('dividend_amounts' not in current or
-                                (day(current.get('dividend_checked')) or date.min) < cutoff):
-            pending.append((current.get('dividend_checked', '') if 'dividend_amounts' in current else '', uid, 'share'))
+    pending = reference_jobs(uids.items(), {**saved, **fresh}, today)
     for _, uid, kind in sorted(pending, key=lambda item: (item[0], item[2] == 'coupon'))[:28]:
         if monotonic() >= reader._deadline - 2:
             break
@@ -192,7 +226,32 @@ def collect(reader, positions, saved, today, *, name_uids=()):
                 if isinstance(events, list):
                     kinds = {text(row.get('couponType')).upper() for row in events if isinstance(row, dict)}
                     kinds.difference_update(('', 'COUPON_TYPE_UNSPECIFIED'))
-                    info.update(coupon_types=sorted(kinds), coupon_checked=today.isoformat())
+                    info.update(coupon_types=sorted(kinds), coupon_checked=today.isoformat(),
+                                coupon_amounts=coupon_amounts(events, uid, info.get('figi')),
+                                coupon_amounts_checked=today.isoformat())
+            elif kind == 'coupon_terms':
+                start = today.isoformat() + 'T00:00:00Z'
+                stop = (today + timedelta(days=366)).isoformat() + 'T23:59:59Z'
+                reply = reader._read('InstrumentsService/GetBondEvents', {
+                    'instrumentId': uid, 'type': 'EVENT_TYPE_CPN', 'from': start, 'to': stop,
+                })
+                events = reply.get('events')
+                info['coupon_terms_attempt'] = today.isoformat()
+                if isinstance(events, list) and len(events) <= 500:
+                    info.update(coupon_terms=coupon_event_terms(events, uid, info.get('figi')),
+                                coupon_terms_checked=today.isoformat())
+            elif kind in DERIVATIVES:
+                reply = reader._read('InstrumentsService/' + DERIVATIVES[kind],
+                                     {'idType': 'INSTRUMENT_ID_TYPE_UID', 'id': uid})
+                row = reply.get('instrument')
+                info['derivative_attempt'] = today.isoformat()
+                if isinstance(row, dict) and row.get('uid') == uid:
+                    terms = derivative_terms(row)
+                    if terms:
+                        info['derivative'] = {**info.get('derivative', {}), **terms}
+                        for field in ('name', 'ticker'):
+                            if field in terms:
+                                info[field] = terms[field]
             else:
                 reply = reader._read('InstrumentsService/GetDividends', {
                     'instrumentId':uid, 'from':DIVIDEND_START.isoformat()+'T00:00:00Z',
